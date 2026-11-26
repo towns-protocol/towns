@@ -79,6 +79,10 @@ COPY packages/subgraph ./packages/subgraph/
 COPY packages/web3 ./packages/web3/
 COPY protocol ./protocol/
 
+# Hotfix: let ponder 0.13 accept Base deposit transactions without a `to` field
+# (see packages/subgraph/scripts/patch-ponder-null-to.sh; remove after upgrading ponder to >= 0.15)
+RUN bash ./packages/subgraph/scripts/patch-ponder-null-to.sh /river
+
 # Build all packages using turbo
 # First generate contract typings (web3 imports from @towns-protocol/contracts/typings)
 RUN bun run turbo typings --filter=@towns-protocol/contracts
