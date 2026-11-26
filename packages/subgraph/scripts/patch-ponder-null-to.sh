@@ -23,10 +23,12 @@ shopt -s nullglob
 candidates=(
     "$ROOT"/node_modules/.bun/ponder@*/node_modules/ponder/dist/esm/utils/rpc.js
     "$ROOT"/node_modules/ponder/dist/esm/utils/rpc.js
+    "$ROOT"/packages/subgraph/node_modules/ponder/dist/esm/utils/rpc.js
 )
 declare -A seen=()
 files=()
 for f in "${candidates[@]}"; do
+    [ -e "$f" ] || continue
     real="$(realpath "$f")"
     if [ -z "${seen[$real]:-}" ]; then
         seen[$real]=1
