@@ -591,6 +591,16 @@ func (ssr *syncSessionRunner) GetSyncId() string {
 }
 
 // Close shuts down the runner and relocates all streams.
+var errSyncSessionRunnerDiscarded = errors.New("sync session runner discarded before start")
+
+// discard releases a runner that was created but never stored or started. Its sync context is
+// derived from the root context, so unless it is cancelled it stays registered with the root
+// context until shutdown. Workers create such runners on every lost race, so without this the
+// root context's child set grows without bound.
+func (ssr *syncSessionRunner) discard() {
+	ssr.cancelSync(errSyncSessionRunnerDiscarded)
+}
+
 func (ssr *syncSessionRunner) Close(err error) {
 	log := logging.FromCtx(ssr.rootCtx)
 
@@ -881,6 +891,7 @@ func (msr *MultiSyncRunner) addToSync(
 			return
 		}
 
+		created := runner
 		if runner, loaded = msr.unfilledSyncs.LoadOrStore(targetNode, runner); !loaded {
 			// If our new runner won the race to be stored for this node, kick off the runner. Streams
 			// are not assignable until the sync session starts.
@@ -888,6 +899,9 @@ func (msr *MultiSyncRunner) addToSync(
 			go runner.Run()
 			runner.WaitUntilStarted()
 			msr.metrics.SyncSessionsInFlight.With(prometheus.Labels{"target_node": targetNode.Hex()}).Dec()
+		} else {
+			// Another worker stored a runner for this node first; ours was never started.
+			created.discard()
 		}
 		pool.Release(1)
 	}
@@ -953,14 +967,17 @@ func (msr *MultiSyncRunner) addToSync(
 					"streamId",
 					record.streamId,
 				)
+				newRunner.discard()
 				msr.streamsToSync <- record
 				return
 			}
 
+			installed := false
 			msr.unfilledSyncs.Compute(
 				targetNode,
 				func(oldRunner *syncSessionRunner, loaded bool) (*syncSessionRunner, xsync.ComputeOp) {
 					if loaded && oldRunner == runner {
+						installed = true
 						go newRunner.Run()
 						newRunner.WaitUntilStarted()
 						return newRunner, xsync.UpdateOp
@@ -968,6 +985,10 @@ func (msr *MultiSyncRunner) addToSync(
 					return oldRunner, xsync.CancelOp
 				},
 			)
+			if !installed {
+				// Another worker already replaced the runner for this node; ours was never started.
+				newRunner.discard()
+			}
 			pool.Release(1)
 
 			log := logging.FromCtx(rootCtx)
