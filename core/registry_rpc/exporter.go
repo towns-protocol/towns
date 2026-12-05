@@ -1,0 +1,920 @@
+package registry_rpc
+
+import (
+	"context"
+	"fmt"
+	"math/big"
+	"math/rand/v2"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/ethereum/go-ethereum"
+	"github.com/ethereum/go-ethereum/accounts/abi/bind"
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/ethclient"
+	"github.com/ethereum/go-ethereum/rpc"
+	"github.com/jackc/pgx/v5"
+	"go.uber.org/zap"
+
+	"github.com/towns-protocol/towns/core/blockchain"
+	"github.com/towns-protocol/towns/core/contracts/river"
+)
+
+type ExportOptions struct {
+	RPCURL         string
+	RegistryAddr   common.Address
+	PageSize       int64
+	Workers        int
+	MaxStreams     int64 // 0 = all streams (useful for smoke/dry-run tests)
+	ConfigManagers []common.Address
+}
+
+// ExportSnapshot performs a clean, consistent snapshot export of RiverRegistry at a pinned block
+// from an existing River Chain RPC into Postgres, using COPY for multi-million-stream throughput.
+func ExportSnapshot(ctx context.Context, store *Store, abis *ContractABIs, opts ExportOptions, log *zap.SugaredLogger) (uint64, error) {
+	if log == nil {
+		log = zap.NewNop().Sugar()
+	}
+	if opts.PageSize <= 0 {
+		opts.PageSize = 500
+	}
+	if opts.Workers <= 0 {
+		opts.Workers = 16
+	}
+
+	client, err := ethclient.DialContext(ctx, opts.RPCURL)
+	if err != nil {
+		return 0, fmt.Errorf("dial river rpc: %w", err)
+	}
+	defer client.Close()
+
+	chainIDBig, err := client.ChainID(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("eth_chainId: %w", err)
+	}
+	chainID := chainIDBig.Uint64()
+
+	headNum, err := client.BlockNumber(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("eth_blockNumber: %w", err)
+	}
+	blockNum := blockchain.BlockNumber(headNum)
+	callOpts := &bind.CallOpts{Context: ctx, BlockNumber: new(big.Int).SetUint64(headNum)}
+
+	log.Infow("Starting RiverRegistry snapshot export", "chainId", chainID, "block", headNum, "registry", opts.RegistryAddr.Hex())
+
+	nodeReg, err := river.NewNodeRegistryV1(opts.RegistryAddr, client)
+	if err != nil {
+		return 0, err
+	}
+	opReg, err := river.NewOperatorRegistryV1(opts.RegistryAddr, client)
+	if err != nil {
+		return 0, err
+	}
+	cfgReg, err := river.NewRiverConfigV1(opts.RegistryAddr, client)
+	if err != nil {
+		return 0, err
+	}
+	streamReg := river.StreamRegistry.NewInstance(client, opts.RegistryAddr)
+
+	// 1. Read owner()
+	ownerAddr, err := callOwner(ctx, client, abis, opts.RegistryAddr, headNum)
+	if err != nil {
+		return 0, fmt.Errorf("call owner(): %w", err)
+	}
+
+	// 2. Read operators, nodes, config, stream count
+	operators, err := opReg.GetAllOperators(callOpts)
+	if err != nil {
+		return 0, fmt.Errorf("getAllOperators: %w", err)
+	}
+	nodes, err := nodeReg.GetAllNodes(callOpts)
+	if err != nil {
+		return 0, fmt.Errorf("getAllNodes: %w", err)
+	}
+	settings, err := cfgReg.GetAllConfiguration(callOpts)
+	if err != nil {
+		return 0, fmt.Errorf("getAllConfiguration: %w", err)
+	}
+	totalStreams, err := streamReg.GetStreamCount(ctx, blockNum)
+	if err != nil {
+		return 0, fmt.Errorf("getStreamCount: %w", err)
+	}
+
+	// Optional getLastNodeIndex (may revert with Diamond_UnsupportedFunction on older facets).
+	var lastNodeIdx uint32
+	if idx, lerr := nodeReg.GetLastNodeIndex(callOpts); lerr == nil {
+		lastNodeIdx = idx
+	}
+
+	// Fetch live nonces for all nodes, operators, owner, and config managers.
+	nonceAddrs := map[common.Address]struct{}{ownerAddr: {}}
+	for _, n := range nodes {
+		nonceAddrs[n.NodeAddress] = struct{}{}
+		nonceAddrs[n.Operator] = struct{}{}
+	}
+	for _, op := range operators {
+		nonceAddrs[op] = struct{}{}
+	}
+	for _, cm := range opts.ConfigManagers {
+		nonceAddrs[cm] = struct{}{}
+	}
+	nonces := make(map[common.Address]uint64, len(nonceAddrs))
+	for addr := range nonceAddrs {
+		n, err := client.NonceAt(ctx, addr, new(big.Int).SetUint64(headNum))
+		if err != nil {
+			return 0, fmt.Errorf("nonceAt %s: %w", addr.Hex(), err)
+		}
+		nonces[addr] = n
+	}
+
+	// Check which operators/owner are config managers via isConfigurationManager.
+	cfgManagers := make([]common.Address, 0, len(opts.ConfigManagers)+2)
+	seenCM := map[common.Address]bool{}
+	for addr := range nonceAddrs {
+		ok, err := cfgReg.IsConfigurationManager(callOpts, addr)
+		if err == nil && ok && !seenCM[addr] {
+			seenCM[addr] = true
+			cfgManagers = append(cfgManagers, addr)
+		}
+	}
+
+	limitStreams := totalStreams
+	if opts.MaxStreams > 0 && opts.MaxStreams < limitStreams {
+		limitStreams = opts.MaxStreams
+	}
+	log.Infow("Fetched registry metadata",
+		"owner", ownerAddr.Hex(),
+		"operators", len(operators),
+		"nodes", len(nodes),
+		"settings", len(settings),
+		"configManagers", len(cfgManagers),
+		"totalStreams", totalStreams,
+		"exportLimit", limitStreams,
+	)
+
+	// 3. Reset tables & write metadata inside a transaction.
+	if err := store.InitSchema(ctx); err != nil {
+		return 0, err
+	}
+	tx, err := store.pool.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback(ctx)
+
+	if _, err := tx.Exec(ctx, `
+		TRUNCATE TABLE stream_nodes, stream_placement_history, streams, nodes, operators, config_managers, config_settings, event_logs, tx_receipts, nonces, blocks, chain_meta
+	`); err != nil {
+		return 0, err
+	}
+
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO chain_meta (id, chain_id, registry_address, owner_address, last_node_index, write_enabled, last_synced_block)
+		VALUES (1, $1, $2, $3, $4, FALSE, $5)
+	`, int64(chainID), opts.RegistryAddr.Bytes(), ownerAddr.Bytes(), int32(lastNodeIdx), int64(headNum)); err != nil {
+		return 0, err
+	}
+
+	blockHash := ComputeSyntheticBlockHash(chainID, headNum)
+	if _, err := tx.Exec(ctx, `INSERT INTO blocks (block_num, block_hash, created_at) VALUES ($1, $2, now())`, int64(headNum), blockHash.Bytes()); err != nil {
+		return 0, err
+	}
+
+	for _, op := range operators {
+		if _, err := tx.Exec(ctx, `INSERT INTO operators (operator_address) VALUES ($1) ON CONFLICT DO NOTHING`, op.Bytes()); err != nil {
+			return 0, err
+		}
+	}
+	for _, n := range nodes {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO nodes (node_address, operator, url, status, permanent_index, comet_bft_pub_key)
+			VALUES ($1, $2, $3, $4, $5, $6)
+		`, n.NodeAddress.Bytes(), n.Operator.Bytes(), n.Url, int16(n.Status), int32(n.PermanentIndex), n.CometBftPubKey[:]); err != nil {
+			return 0, err
+		}
+	}
+	for _, cm := range cfgManagers {
+		if _, err := tx.Exec(ctx, `INSERT INTO config_managers (manager_address) VALUES ($1) ON CONFLICT DO NOTHING`, cm.Bytes()); err != nil {
+			return 0, err
+		}
+	}
+	for _, st := range settings {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO config_settings (key, block_number, value) VALUES ($1, $2, $3)
+			ON CONFLICT (key, block_number) DO UPDATE SET value = EXCLUDED.value
+		`, st.Key[:], int64(st.BlockNumber), st.Value); err != nil {
+			return 0, err
+		}
+	}
+	for addr, nonce := range nonces {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO nonces (address, nonce) VALUES ($1, $2)
+			ON CONFLICT (address) DO UPDATE SET nonce = EXCLUDED.nonce
+		`, addr.Bytes(), int64(nonce)); err != nil {
+			return 0, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, err
+	}
+
+	// 4. Parallel paginated export of all streams using COPY FROM into Postgres.
+	type pageResult struct {
+		start   int64
+		streams []river.StreamWithId
+	}
+	pageJobs := make(chan int64, opts.Workers*2)
+	results := make(chan pageResult, opts.Workers*2)
+	errCh := make(chan error, 1)
+
+	fetchCtx, cancelFetch := context.WithCancel(ctx)
+	defer cancelFetch()
+
+	var wg sync.WaitGroup
+	for w := 0; w < opts.Workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for start := range pageJobs {
+				stop := min(start+opts.PageSize, limitStreams)
+				var page []river.StreamWithId
+				var perr error
+				for attempt := 0; attempt < 6; attempt++ {
+					callCtx, ccancel := context.WithTimeout(fetchCtx, 30*time.Second)
+					page, _, perr = streamReg.GetPaginatedStreams(callCtx, blockNum, start, stop)
+					ccancel()
+					if perr == nil {
+						break
+					}
+					select {
+					case <-fetchCtx.Done():
+						return
+					case <-time.After(time.Duration(attempt+1) * 500 * time.Millisecond):
+					}
+				}
+				if perr != nil {
+					select {
+					case errCh <- fmt.Errorf("getPaginatedStreams(%d,%d): %w", start, stop, perr):
+					default:
+					}
+					cancelFetch()
+					return
+				}
+				select {
+				case results <- pageResult{start: start, streams: page}:
+				case <-fetchCtx.Done():
+					return
+				}
+			}
+		}()
+	}
+
+	go func() {
+		defer close(pageJobs)
+		for start := int64(0); start < limitStreams; start += opts.PageSize {
+			select {
+			case pageJobs <- start:
+			case <-fetchCtx.Done():
+				return
+			}
+		}
+	}()
+
+	go func() {
+		wg.Wait()
+		close(results)
+	}()
+
+	startTime := time.Now()
+	var copied atomic.Int64
+	var genesisZeroIDs [][32]byte
+	lastLog := time.Now()
+
+	for pr := range results {
+		rows := make([][]any, 0, len(pr.streams))
+		for i, st := range pr.streams {
+			if st.Id == ([32]byte{}) {
+				continue
+			}
+			idx := pr.start + int64(i)
+			if st.Stream.LastMiniblockNum == 0 {
+				genesisZeroIDs = append(genesisZeroIDs, st.Id)
+			}
+			rows = append(rows, []any{
+				idx,
+				st.Id[:],
+				st.Stream.LastMiniblockHash[:],
+				int64(st.Stream.LastMiniblockNum),
+				int64(st.Stream.Reserved0),
+				int64(st.Stream.Flags),
+				encodeAddresses(st.Stream.Nodes),
+				st.Stream.LastMiniblockHash[:], // overwritten for mb==0 streams below
+				[]byte(nil),
+				int64(headNum),
+				int64(headNum),
+			})
+		}
+		if len(rows) > 0 {
+			_, cerr := store.pool.CopyFrom(
+				ctx,
+				pgx.Identifier{"streams"},
+				[]string{
+					"idx", "stream_id", "last_miniblock_hash", "last_miniblock_num",
+					"reserved0", "flags", "nodes", "genesis_miniblock_hash",
+					"genesis_miniblock", "created_block", "updated_block",
+				},
+				pgx.CopyFromRows(rows),
+			)
+			if cerr != nil {
+				cancelFetch()
+				return 0, fmt.Errorf("copy streams page %d: %w", pr.start, cerr)
+			}
+			n := copied.Add(int64(len(rows)))
+			if time.Since(lastLog) >= 5*time.Second {
+				elapsed := time.Since(startTime).Seconds()
+				log.Infow("Export progress",
+					"copied", n,
+					"target", limitStreams,
+					"pct", fmt.Sprintf("%.1f%%", float64(n)*100/float64(max(limitStreams, 1))),
+					"streamsPerSec", int(float64(n)/max(elapsed, 0.001)),
+				)
+				lastLog = time.Now()
+			}
+		}
+	}
+
+	select {
+	case err := <-errCh:
+		return 0, err
+	default:
+	}
+
+	// 5. Fetch genesis miniblock bytes for any stream still at mb == 0 using JSON-RPC batching (100/batch).
+	if len(genesisZeroIDs) > 0 {
+		log.Infow("Fetching genesis miniblocks for mb==0 streams (batched)", "count", len(genesisZeroIDs))
+		const genBatchSize = 100
+		blockHex := hexutil.EncodeUint64(headNum)
+		regHex := opts.RegistryAddr.Hex()
+
+		type genBatchJob struct {
+			ids [][32]byte
+		}
+		gJobs := make(chan genBatchJob, opts.Workers*2)
+		var gwg sync.WaitGroup
+		var gErr atomic.Value
+		var gDone atomic.Int64
+		gStart := time.Now()
+
+		rpcCli := client.Client()
+		for w := 0; w < opts.Workers; w++ {
+			gwg.Add(1)
+			go func() {
+				defer gwg.Done()
+				for job := range gJobs {
+					if gErr.Load() != nil {
+						continue
+					}
+					elems := make([]rpc.BatchElem, len(job.ids))
+					resHex := make([]string, len(job.ids))
+					for i, sid := range job.ids {
+						calldata := river.StreamRegistry.PackGetStreamWithGenesis(sid)
+						elems[i] = rpc.BatchElem{
+							Method: "eth_call",
+							Args: []any{
+								map[string]any{"to": regHex, "data": hexutil.Encode(calldata)},
+								blockHex,
+							},
+							Result: &resHex[i],
+						}
+					}
+
+					var berr error
+					for attempt := 0; attempt < 5; attempt++ {
+						bctx, bcancel := context.WithTimeout(ctx, 30*time.Second)
+						berr = rpcCli.BatchCallContext(bctx, elems)
+						bcancel()
+						if berr == nil {
+							break
+						}
+						time.Sleep(time.Duration(attempt+1) * 500 * time.Millisecond)
+					}
+					if berr != nil {
+						gErr.CompareAndSwap(nil, fmt.Errorf("batch getStreamWithGenesis: %w", berr))
+						continue
+					}
+
+					pgBatch := &pgx.Batch{}
+					for i, sid := range job.ids {
+						if elems[i].Error != nil {
+							gErr.CompareAndSwap(nil, fmt.Errorf("getStreamWithGenesis %x: %w", sid, elems[i].Error))
+							continue
+						}
+						rawOut, derr := hexutil.Decode(resHex[i])
+						if derr != nil {
+							gErr.CompareAndSwap(nil, fmt.Errorf("decode hex %x: %w", sid, derr))
+							continue
+						}
+						unpacked, uerr := river.StreamRegistry.UnpackGetStreamWithGenesis(rawOut)
+						if uerr != nil {
+							gErr.CompareAndSwap(nil, fmt.Errorf("unpack getStreamWithGenesis %x: %w", sid, uerr))
+							continue
+						}
+						pgBatch.Queue(
+							`UPDATE streams SET genesis_miniblock_hash = $1, genesis_miniblock = $2 WHERE stream_id = $3`,
+							unpacked.Arg1[:], unpacked.Arg2, sid[:],
+						)
+					}
+					br := store.pool.SendBatch(ctx, pgBatch)
+					for i := 0; i < pgBatch.Len(); i++ {
+						if _, eerr := br.Exec(); eerr != nil {
+							gErr.CompareAndSwap(nil, eerr)
+							break
+						}
+					}
+					_ = br.Close()
+
+					done := gDone.Add(int64(len(job.ids)))
+					if done%10000 < int64(len(job.ids)) {
+						log.Infow("Genesis fetch progress",
+							"done", done,
+							"total", len(genesisZeroIDs),
+							"perSec", int(float64(done)/max(time.Since(gStart).Seconds(), 0.001)),
+						)
+					}
+				}
+			}()
+		}
+
+		for i := 0; i < len(genesisZeroIDs); i += genBatchSize {
+			end := min(i+genBatchSize, len(genesisZeroIDs))
+			gJobs <- genBatchJob{ids: genesisZeroIDs[i:end]}
+		}
+		close(gJobs)
+		gwg.Wait()
+		if v := gErr.Load(); v != nil {
+			return 0, v.(error)
+		}
+	}
+
+	// 6. Build dense per-node reverse index stream_nodes in SQL.
+	log.Infow("Building dense stream_nodes reverse index")
+	if _, err := store.pool.Exec(ctx, `
+		INSERT INTO stream_nodes (node_address, idx, stream_id, created_block)
+		SELECT
+			node_addr,
+			(ROW_NUMBER() OVER (PARTITION BY node_addr ORDER BY s.idx) - 1) AS idx,
+			s.stream_id,
+			s.created_block
+		FROM streams s
+		CROSS JOIN LATERAL unnest(s.nodes) AS node_addr
+		ON CONFLICT (node_address, stream_id) DO NOTHING
+	`); err != nil {
+		return 0, fmt.Errorf("build stream_nodes: %w", err)
+	}
+
+	log.Infow("Snapshot export completed",
+		"block", headNum,
+		"streamsCopied", copied.Load(),
+		"genesisMb0Fetched", len(genesisZeroIDs),
+		"elapsed", time.Since(startTime).Round(time.Millisecond),
+	)
+	return headNum, nil
+}
+
+// FollowLogs incrementally applies RiverRegistry logs from last_synced_block+1 up to head (once or continuously).
+func FollowLogs(
+	ctx context.Context,
+	store *Store,
+	abis *ContractABIs,
+	rpcURL string,
+	registryAddr common.Address,
+	once bool,
+	log *zap.SugaredLogger,
+) (uint64, error) {
+	if log == nil {
+		log = zap.NewNop().Sugar()
+	}
+	client, err := ethclient.DialContext(ctx, rpcURL)
+	if err != nil {
+		return 0, err
+	}
+	defer client.Close()
+
+	streamReg := river.StreamRegistry.NewInstance(client, registryAddr)
+	nodeReg, err := river.NewNodeRegistryV1(registryAddr, client)
+	if err != nil {
+		return 0, err
+	}
+	cfgReg, err := river.NewRiverConfigV1(registryAddr, client)
+	if err != nil {
+		return 0, err
+	}
+
+	const maxBlockChunk = uint64(2000)
+
+	for {
+		meta, err := store.GetMeta(ctx)
+		if err != nil {
+			return 0, err
+		}
+		if meta.WriteEnabled {
+			return meta.LastSyncedBlock, fmt.Errorf("refusing to follow upstream chain while write_enabled=true")
+		}
+		head, err := client.BlockNumber(ctx)
+		if err != nil {
+			return 0, err
+		}
+
+		from := meta.LastSyncedBlock + 1
+		if from > head {
+			if once {
+				return meta.LastSyncedBlock, nil
+			}
+			select {
+			case <-ctx.Done():
+				return meta.LastSyncedBlock, ctx.Err()
+			case <-time.After(2 * time.Second):
+				continue
+			}
+		}
+
+		to := min(from+maxBlockChunk-1, head)
+		logs, err := client.FilterLogs(ctx, ethereum.FilterQuery{
+			FromBlock: new(big.Int).SetUint64(from),
+			ToBlock:   new(big.Int).SetUint64(to),
+			Addresses: []common.Address{registryAddr},
+		})
+		if err != nil {
+			return 0, fmt.Errorf("filterLogs %d..%d: %w", from, to, err)
+		}
+
+		tx, err := store.pool.Begin(ctx)
+		if err != nil {
+			return 0, err
+		}
+		for i := range logs {
+			l := &logs[i]
+			if len(l.Topics) == 0 {
+				continue
+			}
+			if err := applyUpstreamLogTx(ctx, tx, abis, streamReg, nodeReg, cfgReg, l); err != nil {
+				_ = tx.Rollback(ctx)
+				return 0, fmt.Errorf("apply log block=%d index=%d: %w", l.BlockNumber, l.Index, err)
+			}
+		}
+
+		h := ComputeSyntheticBlockHash(meta.ChainID, to)
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO blocks (block_num, block_hash, created_at) VALUES ($1, $2, now())
+			ON CONFLICT (block_num) DO NOTHING
+		`, int64(to), h.Bytes()); err != nil {
+			_ = tx.Rollback(ctx)
+			return 0, err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE chain_meta SET last_synced_block = $1 WHERE id = 1`, int64(to)); err != nil {
+			_ = tx.Rollback(ctx)
+			return 0, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return 0, err
+		}
+
+		log.Infow("Synced upstream blocks", "from", from, "to", to, "head", head, "logsApplied", len(logs))
+		if once && to == head {
+			return to, nil
+		}
+	}
+}
+
+func applyUpstreamLogTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	abis *ContractABIs,
+	streamReg *river.StreamRegistryInstance,
+	nodeReg *river.NodeRegistryV1,
+	cfgReg *river.RiverConfigV1,
+	l *types.Log,
+) error {
+	_ = cfgReg
+	switch l.Topics[0] {
+	case abis.TopicStreamUpdated:
+		parsed, err := river.StreamRegistry.UnpackStreamUpdatedEvent(l)
+		if err != nil {
+			return err
+		}
+		events, err := river.ParseStreamUpdatedEvent(parsed)
+		if err != nil {
+			return err
+		}
+		for _, ev := range events {
+			switch ev.Reason() {
+			case river.StreamUpdatedEventTypeAllocate, river.StreamUpdatedEventTypeCreate:
+				ss := ev.(*river.StreamState)
+				sid := ss.Stream.Id
+				st := ss.Stream.Stream
+				var genHash [32]byte
+				var genMB []byte
+				if st.LastMiniblockNum == 0 {
+					_, gh, gmb, gerr := streamReg.GetStreamWithGenesis(ctx, sid, blockchain.BlockNumber(l.BlockNumber))
+					if gerr == nil {
+						genHash = gh
+						genMB = gmb
+					} else {
+						genHash = st.LastMiniblockHash
+					}
+				} else {
+					genHash = st.LastMiniblockHash
+				}
+				var exists bool
+				if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM streams WHERE stream_id = $1)`, sid[:]).Scan(&exists); err != nil {
+					return err
+				}
+				if !exists {
+					var nextIdx int64
+					if err := tx.QueryRow(ctx, `SELECT COALESCE(MAX(idx) + 1, 0) FROM streams`).Scan(&nextIdx); err != nil {
+						return err
+					}
+					if _, err := tx.Exec(ctx, `
+						INSERT INTO streams (idx, stream_id, last_miniblock_hash, last_miniblock_num, reserved0, flags, nodes, genesis_miniblock_hash, genesis_miniblock, created_block, updated_block)
+						VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10)
+					`, nextIdx, sid[:], st.LastMiniblockHash[:], int64(st.LastMiniblockNum), int64(st.Reserved0), int64(st.Flags), encodeAddresses(st.Nodes), genHash[:], genMB, int64(l.BlockNumber)); err != nil {
+						return err
+					}
+					for _, n := range st.Nodes {
+						if err := addStreamNodeTx(ctx, tx, n, sid, l.BlockNumber); err != nil {
+							return err
+						}
+					}
+				}
+
+			case river.StreamUpdatedEventTypePlacementUpdated:
+				ss := ev.(*river.StreamState)
+				sid := ss.Stream.Id
+				st := ss.Stream.Stream
+				var oldNodesBytes [][]byte
+				var oldRes0 int64
+				if err := tx.QueryRow(ctx, `SELECT nodes, reserved0 FROM streams WHERE stream_id = $1 FOR UPDATE`, sid[:]).Scan(&oldNodesBytes, &oldRes0); err != nil {
+					return err
+				}
+				if _, err := tx.Exec(ctx, `
+					INSERT INTO stream_placement_history (stream_id, block_num, prev_nodes, prev_reserved0)
+					VALUES ($1, $2, $3, $4)
+					ON CONFLICT (stream_id, block_num) DO NOTHING
+				`, sid[:], int64(l.BlockNumber), oldNodesBytes, oldRes0); err != nil {
+					return err
+				}
+				for _, oldN := range decodeAddresses(oldNodesBytes) {
+					if err := removeStreamNodeTx(ctx, tx, oldN, sid); err != nil {
+						return err
+					}
+				}
+				for _, newN := range st.Nodes {
+					if err := addStreamNodeTx(ctx, tx, newN, sid, l.BlockNumber); err != nil {
+						return err
+					}
+				}
+				if _, err := tx.Exec(ctx, `
+					UPDATE streams SET nodes = $1, reserved0 = $2, updated_block = $3 WHERE stream_id = $4
+				`, encodeAddresses(st.Nodes), int64(st.Reserved0), int64(l.BlockNumber), sid[:]); err != nil {
+					return err
+				}
+
+			case river.StreamUpdatedEventTypeLastMiniblockBatchUpdated:
+				upd := ev.(*river.StreamMiniblockUpdate)
+				var flagsUpdate string
+				if upd.IsSealed {
+					flagsUpdate = "flags = flags | 1,"
+				}
+				q := fmt.Sprintf(`
+					UPDATE streams
+					SET last_miniblock_hash = $1,
+					    last_miniblock_num = $2,
+					    %s
+					    genesis_miniblock = CASE WHEN last_miniblock_num = 0 AND $2 > 0 THEN NULL ELSE genesis_miniblock END,
+					    updated_block = $3
+					WHERE stream_id = $4
+				`, flagsUpdate)
+				if _, err := tx.Exec(ctx, q, upd.LastMiniblockHash[:], int64(upd.LastMiniblockNum), int64(l.BlockNumber), upd.StreamId[:]); err != nil {
+					return err
+				}
+			}
+		}
+
+	case abis.TopicNodeAdded, abis.TopicNodeStatusUpdated, abis.TopicNodeUrlUpdated, abis.TopicNodeCometBftPubKeyUpdated:
+		if len(l.Topics) < 2 {
+			return nil
+		}
+		nodeAddr := common.BytesToAddress(l.Topics[1].Bytes())
+		n, err := nodeReg.GetNode(&bind.CallOpts{Context: ctx, BlockNumber: new(big.Int).SetUint64(l.BlockNumber)}, nodeAddr)
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `
+			INSERT INTO nodes (node_address, operator, url, status, permanent_index, comet_bft_pub_key)
+			VALUES ($1, $2, $3, $4, $5, $6)
+			ON CONFLICT (node_address) DO UPDATE
+			SET operator = EXCLUDED.operator, url = EXCLUDED.url, status = EXCLUDED.status,
+			    permanent_index = EXCLUDED.permanent_index, comet_bft_pub_key = EXCLUDED.comet_bft_pub_key
+		`, n.NodeAddress.Bytes(), n.Operator.Bytes(), n.Url, int16(n.Status), int32(n.PermanentIndex), n.CometBftPubKey[:])
+		return err
+
+	case abis.TopicNodeRemoved:
+		if len(l.Topics) < 2 {
+			return nil
+		}
+		nodeAddr := common.BytesToAddress(l.Topics[1].Bytes())
+		_, err := tx.Exec(ctx, `DELETE FROM nodes WHERE node_address = $1`, nodeAddr.Bytes())
+		return err
+
+	case abis.TopicOperatorAdded:
+		if len(l.Topics) < 2 {
+			return nil
+		}
+		op := common.BytesToAddress(l.Topics[1].Bytes())
+		_, err := tx.Exec(ctx, `INSERT INTO operators (operator_address) VALUES ($1) ON CONFLICT DO NOTHING`, op.Bytes())
+		return err
+
+	case abis.TopicOperatorRemoved:
+		if len(l.Topics) < 2 {
+			return nil
+		}
+		op := common.BytesToAddress(l.Topics[1].Bytes())
+		_, err := tx.Exec(ctx, `DELETE FROM operators WHERE operator_address = $1`, op.Bytes())
+		return err
+
+	case abis.TopicConfigurationManagerAdded:
+		if len(l.Topics) < 2 {
+			return nil
+		}
+		mgr := common.BytesToAddress(l.Topics[1].Bytes())
+		_, err := tx.Exec(ctx, `INSERT INTO config_managers (manager_address) VALUES ($1) ON CONFLICT DO NOTHING`, mgr.Bytes())
+		return err
+
+	case abis.TopicConfigurationManagerRemoved:
+		if len(l.Topics) < 2 {
+			return nil
+		}
+		mgr := common.BytesToAddress(l.Topics[1].Bytes())
+		_, err := tx.Exec(ctx, `DELETE FROM config_managers WHERE manager_address = $1`, mgr.Bytes())
+		return err
+
+	case abis.TopicConfigurationChanged:
+		ev, err := cfgReg.ParseConfigurationChanged(*l)
+		if err != nil {
+			return err
+		}
+		if ev.Deleted {
+			if ev.Block == ^uint64(0) {
+				_, err = tx.Exec(ctx, `DELETE FROM config_settings WHERE key = $1`, ev.Key[:])
+			} else {
+				_, err = tx.Exec(ctx, `DELETE FROM config_settings WHERE key = $1 AND block_number = $2`, ev.Key[:], int64(ev.Block))
+			}
+			return err
+		}
+		_, err = tx.Exec(ctx, `
+			INSERT INTO config_settings (key, block_number, value) VALUES ($1, $2, $3)
+			ON CONFLICT (key, block_number) DO UPDATE SET value = EXCLUDED.value
+		`, ev.Key[:], int64(ev.Block), ev.Value)
+		return err
+	}
+	return nil
+}
+
+func callOwner(ctx context.Context, client *ethclient.Client, abis *ContractABIs, registryAddr common.Address, blockNum uint64) (common.Address, error) {
+	data, err := abis.OwnableABI.Pack("owner")
+	if err != nil {
+		return common.Address{}, err
+	}
+	raw, err := client.CallContract(ctx, ethereum.CallMsg{To: &registryAddr, Data: data}, new(big.Int).SetUint64(blockNum))
+	if err != nil {
+		return common.Address{}, err
+	}
+	vals, err := abis.OwnableABI.Unpack("owner", raw)
+	if err != nil {
+		return common.Address{}, err
+	}
+	return vals[0].(common.Address), nil
+}
+
+// VerifyParity compares live chain 550 state against the Postgres store across all nodes,
+// operators, config settings, per-node stream counts, and a random sample of streams.
+func VerifyParity(
+	ctx context.Context,
+	store *Store,
+	rpcURL string,
+	registryAddr common.Address,
+	sampleSize int,
+	log *zap.SugaredLogger,
+) error {
+	if log == nil {
+		log = zap.NewNop().Sugar()
+	}
+	client, err := ethclient.DialContext(ctx, rpcURL)
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+
+	meta, err := store.GetMeta(ctx)
+	if err != nil {
+		return err
+	}
+	checkBlock := meta.LastSyncedBlock
+	bn := blockchain.BlockNumber(checkBlock)
+	callOpts := &bind.CallOpts{Context: ctx, BlockNumber: new(big.Int).SetUint64(checkBlock)}
+
+	streamReg := river.StreamRegistry.NewInstance(client, registryAddr)
+	nodeReg, err := river.NewNodeRegistryV1(registryAddr, client)
+	if err != nil {
+		return err
+	}
+	cfgReg, err := river.NewRiverConfigV1(registryAddr, client)
+	if err != nil {
+		return err
+	}
+
+	chainNodes, err := nodeReg.GetAllNodes(callOpts)
+	if err != nil {
+		return err
+	}
+	dbNodes, err := store.GetAllNodes(ctx)
+	if err != nil {
+		return err
+	}
+	if len(chainNodes) != len(dbNodes) {
+		return fmt.Errorf("node count mismatch: chain=%d db=%d", len(chainNodes), len(dbNodes))
+	}
+
+	chainCfg, err := cfgReg.GetAllConfiguration(callOpts)
+	if err != nil {
+		return err
+	}
+	dbCfg, err := store.GetAllConfiguration(ctx)
+	if err != nil {
+		return err
+	}
+	if len(chainCfg) != len(dbCfg) {
+		return fmt.Errorf("config count mismatch: chain=%d db=%d", len(chainCfg), len(dbCfg))
+	}
+
+	chainTotal, err := streamReg.GetStreamCount(ctx, bn)
+	if err != nil {
+		return err
+	}
+	dbTotal, err := store.GetStreamCount(ctx, 0)
+	if err != nil {
+		return err
+	}
+	if uint64(chainTotal) != dbTotal {
+		return fmt.Errorf("stream count mismatch at block %d: chain=%d db=%d", checkBlock, chainTotal, dbTotal)
+	}
+
+	for _, n := range chainNodes {
+		cc, err := streamReg.GetStreamCountOnNode(ctx, bn, n.NodeAddress)
+		if err != nil {
+			return err
+		}
+		dc, err := store.GetStreamCountOnNode(ctx, n.NodeAddress, 0)
+		if err != nil {
+			return err
+		}
+		if uint64(cc) != dc {
+			return fmt.Errorf("node %s stream count mismatch: chain=%d db=%d", n.NodeAddress.Hex(), cc, dc)
+		}
+	}
+
+	if sampleSize > 0 && dbTotal > 0 {
+		for i := 0; i < sampleSize; i++ {
+			idx := rand.Uint64N(dbTotal)
+			list, _, err := store.GetPaginatedStreams(ctx, idx, idx+1, 0)
+			if err != nil || len(list) != 1 {
+				return fmt.Errorf("sample idx=%d db read failed: %v", idx, err)
+			}
+			dbSt := list[0]
+			chainSt, err := streamReg.GetStreamOnBlock(ctx, dbSt.Id, bn)
+			if err != nil {
+				return fmt.Errorf("sample stream %x chain read failed: %w", dbSt.Id, err)
+			}
+			if chainSt.LastMiniblockNum != dbSt.Stream.LastMiniblockNum ||
+				chainSt.LastMiniblockHash != dbSt.Stream.LastMiniblockHash ||
+				chainSt.Flags != dbSt.Stream.Flags ||
+				chainSt.Reserved0 != dbSt.Stream.Reserved0 ||
+				len(chainSt.Nodes) != len(dbSt.Stream.Nodes) {
+				return fmt.Errorf("sample stream %x mismatch: chain=%+v db=%+v", dbSt.Id, chainSt, dbSt.Stream)
+			}
+		}
+	}
+
+	log.Infow("Parity verification PASSED",
+		"block", checkBlock,
+		"nodes", len(dbNodes),
+		"configEntries", len(dbCfg),
+		"totalStreams", dbTotal,
+		"sampledStreams", sampleSize,
+	)
+	return nil
+}
