@@ -331,9 +331,10 @@ func (s *Store) PruneOldHistory(ctx context.Context, retentionBlocks uint64) err
 //     horizon down to [oldLive, oldLive+R) preserving exact idx order.
 //
 // This guarantees every read at block B >= cutoff still sees a contiguous prefix [0, count(B))
-// on the O(log N) fast path, while touching only O(tombstones + recent_1h_rows) instead of the
-// full node table. Never runs while write_enabled=false; handles 1 randomly chosen eligible node
-// per call with per-statement 5s statement_timeout and 2s lock_timeout (R28, R29).
+// on the O(log N) fast path, while writing only O(tombstones + recent_1h_rows) rows (the initial
+// oldLive count is an index-only scan over idx_stream_nodes_covering). Never runs while
+// write_enabled=false; handles 1 randomly chosen eligible node per call with per-statement 5s
+// statement_timeout and 2s lock_timeout (R28, R29, R30).
 func (s *Store) CompactTombstones(ctx context.Context, retentionBlocks uint64) (int, error) {
 	head, err := s.HeadBlock(ctx)
 	if err != nil || head.Number <= retentionBlocks {
@@ -467,13 +468,13 @@ func (s *Store) CompactTombstones(ctx context.Context, retentionBlocks uint64) (
 		}
 	}
 
-	// 3. Shift only the R recent rows (created_block >= cutoff) down to [oldLive, oldLive+R)
-	//    preserving exact creation order so reads at any block B >= cutoff see a contiguous prefix (R27).
+	// 3. Shift only the R recent rows (created_block >= cutoff, which all sit at idx >= oldLive)
+	//    down to [oldLive, oldLive+R) preserving exact creation order (R27, R30).
 	if _, err := tx.Exec(ctx, `
 		WITH recent AS (
 			SELECT idx AS old_idx, ($3::bigint + ROW_NUMBER() OVER (ORDER BY idx ASC) - 1) AS new_idx
 			FROM stream_nodes
-			WHERE node_address = $1 AND created_block >= $2
+			WHERE node_address = $1 AND idx >= $3 AND created_block >= $2
 		)
 		UPDATE stream_nodes sn
 		SET idx = -(r.new_idx + 1)
