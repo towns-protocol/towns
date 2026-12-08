@@ -6,6 +6,7 @@ import (
 	"math/big"
 	"math/rand/v2"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -587,6 +588,16 @@ func FollowLogs(
 		if err != nil {
 			return 0, err
 		}
+		// Lock chain_meta first (canonical lock order) and guard against concurrent promotion (R22).
+		var txWriteEnabled bool
+		if err := tx.QueryRow(ctx, `SELECT write_enabled FROM chain_meta WHERE id = 1 FOR UPDATE`).Scan(&txWriteEnabled); err != nil {
+			_ = tx.Rollback(ctx)
+			return 0, err
+		}
+		if txWriteEnabled {
+			_ = tx.Rollback(ctx)
+			return meta.LastSyncedBlock, fmt.Errorf("refusing to follow upstream chain while write_enabled=true")
+		}
 		for i := range logs {
 			l := &logs[i]
 			if len(l.Topics) == 0 {
@@ -799,6 +810,11 @@ func applyUpstreamLogTx(
 			// Fall back to latest on non-archive op-geth nodes (R17).
 			n, err = nodeReg.GetNode(&bind.CallOpts{Context: ctx}, nodeAddr)
 			if err != nil {
+				// If the node was subsequently removed before latest, skip the stale upsert (R24);
+				// the later NodeRemoved log ensures deletion.
+				if strings.Contains(strings.ToUpper(err.Error()), ErrNodeNotFound) {
+					return nil
+				}
 				return err
 			}
 		}

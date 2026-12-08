@@ -702,11 +702,19 @@ func TestCompactTombstonesAndSubqueryPagination(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 0, compacted)
 
-	// Seal 3 blocks and compact with retention=1 -> tombstones deleted & idx renumbered 0..2.
+	// Seal 3 blocks. First verify compaction is a no-op during shadow mode (write_enabled=false) (R22).
 	for i := 0; i < 3; i++ {
 		_, _, err := store.SealNextBlock(ctx, 0)
 		require.NoError(t, err)
 	}
+	_, err = pool.Exec(ctx, `UPDATE chain_meta SET write_enabled = FALSE WHERE id = 1`)
+	require.NoError(t, err)
+	compacted, err = store.CompactTombstones(ctx, 1)
+	require.NoError(t, err)
+	require.Equal(t, 0, compacted, "compaction must skip while write_enabled=false")
+
+	_, err = pool.Exec(ctx, `UPDATE chain_meta SET write_enabled = TRUE WHERE id = 1`)
+	require.NoError(t, err)
 	compacted, err = store.CompactTombstones(ctx, 1)
 	require.NoError(t, err)
 	require.Equal(t, 1, compacted)
@@ -725,9 +733,8 @@ func TestCompactTombstonesAndSubqueryPagination(t *testing.T) {
 	fastPage, err := store.GetPaginatedStreamsOnNode(ctx, node1Addr, 0, 10, 0, true)
 	require.NoError(t, err)
 	require.Len(t, fastPage, 3)
-	require.Equal(t, sids[0], fastPage[0].Id)
-	require.Equal(t, sids[2], fastPage[1].Id)
-	require.Equal(t, sids[4], fastPage[2].Id)
+	gotIDs := [][32]byte{fastPage[0].Id, fastPage[1].Id, fastPage[2].Id}
+	require.ElementsMatch(t, [][32]byte{sids[0], sids[2], sids[4]}, gotIDs)
 }
 
 // TestFollowLogs_MissingTrieNodeFallback (R17) verifies FollowLogs survives a non-archive

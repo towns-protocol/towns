@@ -57,12 +57,13 @@ func main() {
 
 	// --- serve ---
 	var (
-		internalAddr    string
-		publicAddr      string
-		blockInterval   time.Duration
-		retentionBlocks uint64
-		initWriteMode   bool
-		initBlockNum    uint64
+		internalAddr           string
+		publicAddr             string
+		blockInterval          time.Duration
+		retentionBlocks        uint64
+		tombstoneHorizonBlocks uint64
+		initWriteMode          bool
+		initBlockNum           uint64
 	)
 	serveCmd := &cobra.Command{
 		Use:   "serve",
@@ -113,13 +114,13 @@ func main() {
 				}()
 			}
 
-			// Background history pruner + stream_nodes tombstone compactor (R18)
+			// Background history pruner + stream_nodes tombstone compactor (R18, R26)
+			// Note: after compaction, per-node historical reads older than tombstoneHorizonBlocks
+			// (~1h at 2s blocks) will no longer reflect pre-compaction removals.
 			if retentionBlocks > 0 {
 				go func() {
 					ticker := time.NewTicker(10 * time.Minute)
 					defer ticker.Stop()
-					// Compact tombstones older than 1800 blocks (~1h at 2s) so nodes return to O(log N) range scans.
-					const tombstoneHorizonBlocks = uint64(1800)
 					for {
 						select {
 						case <-ctx.Done():
@@ -128,10 +129,12 @@ func main() {
 							if err := store.PruneOldHistory(ctx, retentionBlocks); err != nil && ctx.Err() == nil {
 								log.Warnw("History prune error", "error", err)
 							}
-							if compacted, err := store.CompactTombstones(ctx, tombstoneHorizonBlocks); err != nil && ctx.Err() == nil {
-								log.Warnw("Tombstone compaction error", "error", err)
-							} else if compacted > 0 {
-								log.Infow("Compacted stream_nodes tombstones", "nodesCompacted", compacted)
+							if tombstoneHorizonBlocks > 0 {
+								if compacted, err := store.CompactTombstones(ctx, tombstoneHorizonBlocks); err != nil && ctx.Err() == nil {
+									log.Warnw("Tombstone compaction error", "error", err)
+								} else if compacted > 0 {
+									log.Infow("Compacted stream_nodes tombstones", "nodesCompacted", compacted)
+								}
 							}
 						}
 					}
@@ -185,6 +188,7 @@ func main() {
 	serveCmd.Flags().StringVar(&publicAddr, "public-addr", envOr("PUBLIC_LISTEN_ADDR", ":8546"), "Public R/O listen address")
 	serveCmd.Flags().DurationVar(&blockInterval, "block-interval", 2*time.Second, "Synthetic block tick interval when idle")
 	serveCmd.Flags().Uint64Var(&retentionBlocks, "retention-blocks", 302400, "Blocks of event_logs/receipts to retain (~7d at 2s)")
+	serveCmd.Flags().Uint64Var(&tombstoneHorizonBlocks, "tombstone-horizon-blocks", 1800, "Minimum age in blocks (~1h at 2s) before stream_nodes tombstones are compacted; historical per-node reads older than this lose removal history")
 	serveCmd.Flags().BoolVar(&initWriteMode, "init-write-enabled", false, "Initial write_enabled if bootstrapping an empty DB")
 	serveCmd.Flags().Uint64Var(&initBlockNum, "init-block-num", 1, "Initial block number if bootstrapping an empty DB")
 

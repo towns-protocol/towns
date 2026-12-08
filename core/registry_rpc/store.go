@@ -323,9 +323,10 @@ func (s *Store) PruneOldHistory(ctx context.Context, retentionBlocks uint64) err
 }
 
 // CompactTombstones removes stream_nodes tombstones older than retentionBlocks behind head
-// and densely renumbers idx for affected nodes in a single transaction, returning them to
-// the O(log N) range-scan fast path (R18). Skips any node that still has recent tombstones
-// within retentionBlocks so active startup scans are never disturbed.
+// and fills freed slots using O(K) swap-and-pop from the tail (only moving live rows with
+// idx >= liveCount into tombstone slots < liveCount), returning the node to the O(log N)
+// range-scan fast path without rewriting the full table (R18, R22, R23).
+// Never runs while write_enabled=false (shadow mode) and caps work to 1 node per call with a 5s timeout.
 func (s *Store) CompactTombstones(ctx context.Context, retentionBlocks uint64) (int, error) {
 	head, err := s.HeadBlock(ctx)
 	if err != nil || head.Number <= retentionBlocks {
@@ -347,71 +348,113 @@ func (s *Store) CompactTombstones(ctx context.Context, retentionBlocks uint64) (
 		return 0, nil
 	}
 
-	// Lock chain_meta so no concurrent write mutates stream_nodes during renumbering.
-	if _, err := tx.Exec(ctx, `SELECT id FROM chain_meta WHERE id = 1 FOR UPDATE`); err != nil {
+	if _, err := tx.Exec(ctx, `SET LOCAL statement_timeout = '5000'`); err != nil {
 		return 0, err
 	}
 
-	rows, err := tx.Query(ctx, `
+	// Lock chain_meta (canonical lock order) and skip during shadow mode (write_enabled=false) (R22).
+	var writeEnabled bool
+	if err := tx.QueryRow(ctx, `SELECT write_enabled FROM chain_meta WHERE id = 1 FOR UPDATE`).Scan(&writeEnabled); err != nil {
+		return 0, err
+	}
+	if !writeEnabled {
+		return 0, nil
+	}
+
+	// Pick at most 1 eligible node per tick to bound lock hold time (R23).
+	var nodeAddr []byte
+	err = tx.QueryRow(ctx, `
 		SELECT node_address
 		FROM stream_nodes
 		WHERE removed_block IS NOT NULL
 		GROUP BY node_address
 		HAVING MAX(removed_block) < $1
-	`, cutoff)
+		LIMIT 1
+	`, cutoff).Scan(&nodeAddr)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, nil
+	}
 	if err != nil {
 		return 0, err
 	}
-	var eligible [][]byte
-	for rows.Next() {
-		var na []byte
-		if err := rows.Scan(&na); err != nil {
-			rows.Close()
-			return 0, err
-		}
-		eligible = append(eligible, na)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
+
+	var liveCount int64
+	if err := tx.QueryRow(ctx, `
+		SELECT COUNT(*) FROM stream_nodes WHERE node_address = $1 AND removed_block IS NULL
+	`, nodeAddr).Scan(&liveCount); err != nil {
 		return 0, err
 	}
-	if len(eligible) == 0 {
-		return 0, nil
+
+	// Collect tombstone slots below liveCount (holes to fill) and live tail rows at >= liveCount.
+	holeRows, err := tx.Query(ctx, `
+		SELECT idx FROM stream_nodes
+		WHERE node_address = $1 AND removed_block IS NOT NULL AND idx < $2
+		ORDER BY idx ASC
+	`, nodeAddr, liveCount)
+	if err != nil {
+		return 0, err
+	}
+	var holes []int64
+	for holeRows.Next() {
+		var h int64
+		if err := holeRows.Scan(&h); err != nil {
+			holeRows.Close()
+			return 0, err
+		}
+		holes = append(holes, h)
+	}
+	holeRows.Close()
+	if err := holeRows.Err(); err != nil {
+		return 0, err
 	}
 
-	for _, na := range eligible {
-		if _, err := tx.Exec(ctx, `
-			DELETE FROM stream_nodes WHERE node_address = $1 AND removed_block IS NOT NULL
-		`, na); err != nil {
+	tailRows, err := tx.Query(ctx, `
+		SELECT idx FROM stream_nodes
+		WHERE node_address = $1 AND removed_block IS NULL AND idx >= $2
+		ORDER BY idx DESC
+	`, nodeAddr, liveCount)
+	if err != nil {
+		return 0, err
+	}
+	var tails []int64
+	for tailRows.Next() {
+		var ti int64
+		if err := tailRows.Scan(&ti); err != nil {
+			tailRows.Close()
 			return 0, err
 		}
-		// Two-phase dense renumber avoids PK (node_address, idx) collisions during UPDATE.
+		tails = append(tails, ti)
+	}
+	tailRows.Close()
+	if err := tailRows.Err(); err != nil {
+		return 0, err
+	}
+
+	// Delete all tombstones first, freeing every slot in `holes` with zero PK collisions.
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM stream_nodes WHERE node_address = $1 AND removed_block IS NOT NULL
+	`, nodeAddr); err != nil {
+		return 0, err
+	}
+
+	if len(holes) == len(tails) && len(holes) > 0 {
+		// O(K) single-statement swap-and-pop moving only tail live rows into freed holes.
 		if _, err := tx.Exec(ctx, `
-			WITH numbered AS (
-				SELECT idx AS old_idx, (ROW_NUMBER() OVER (ORDER BY idx ASC) - 1) AS new_idx
-				FROM stream_nodes
-				WHERE node_address = $1
-			)
 			UPDATE stream_nodes sn
-			SET idx = -(n.new_idx + 1)
-			FROM numbered n
-			WHERE sn.node_address = $1 AND sn.idx = n.old_idx AND n.old_idx <> n.new_idx
-		`, na); err != nil {
+			SET idx = m.new_idx
+			FROM unnest($2::bigint[], $3::bigint[]) AS m(old_idx, new_idx)
+			WHERE sn.node_address = $1 AND sn.idx = m.old_idx
+		`, nodeAddr, tails, holes); err != nil {
 			return 0, err
 		}
-		if _, err := tx.Exec(ctx, `
-			UPDATE stream_nodes
-			SET idx = (-idx) - 1
-			WHERE node_address = $1 AND idx < 0
-		`, na); err != nil {
-			return 0, err
-		}
+	} else if len(holes) != len(tails) {
+		return 0, fmt.Errorf("stream_nodes invariant violation during compaction: holes=%d tails=%d", len(holes), len(tails))
 	}
 
 	if err := tx.Commit(ctx); err != nil {
 		return 0, err
 	}
-	return len(eligible), nil
+	return 1, nil
 }
 
 // --- Read Methods ---
@@ -932,33 +975,25 @@ func (s *Store) IsConfigurationManager(ctx context.Context, addr common.Address)
 }
 
 // GetNonce returns the pending nonce (including accepted open-block txs) when includePending=true,
-// or the sealed nonce at head (excluding unsealed open-block txs) when includePending=false (R19).
+// or the sealed nonce at head (excluding unsealed open-block txs) in a single snapshot query (R19, R25).
 func (s *Store) GetNonce(ctx context.Context, addr common.Address, includePending bool) (uint64, error) {
-	var n int64
-	err := s.pool.QueryRow(ctx, `SELECT nonce FROM nonces WHERE address = $1`, addr.Bytes()).Scan(&n)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return 0, nil
-	}
-	if err != nil {
-		return 0, err
-	}
 	if includePending {
-		return uint64(n), nil
+		var n int64
+		err := s.pool.QueryRow(ctx, `SELECT nonce FROM nonces WHERE address = $1`, addr.Bytes()).Scan(&n)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return 0, nil
+		}
+		return uint64(n), err
 	}
-	head, err := s.HeadBlock(ctx)
-	if err != nil {
-		return 0, err
-	}
-	var openCount int64
-	if err := s.pool.QueryRow(ctx, `
-		SELECT COUNT(*) FROM tx_receipts WHERE from_addr = $1 AND block_num > $2
-	`, addr.Bytes(), int64(head.Number)).Scan(&openCount); err != nil {
-		return 0, err
-	}
-	if openCount >= n {
-		return 0, nil
-	}
-	return uint64(n - openCount), nil
+	var sealedNonce int64
+	err := s.pool.QueryRow(ctx, `
+		SELECT GREATEST(
+			0,
+			COALESCE((SELECT nonce FROM nonces WHERE address = $1), 0) -
+			(SELECT COUNT(*) FROM tx_receipts WHERE from_addr = $1 AND block_num > COALESCE((SELECT MAX(block_num) FROM blocks), 0))
+		)
+	`, addr.Bytes()).Scan(&sealedNonce)
+	return uint64(sealedNonce), err
 }
 
 // GetReceipt returns the transaction receipt ONLY once its block has been sealed (block_num <= head).

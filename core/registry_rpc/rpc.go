@@ -366,6 +366,7 @@ func (s *Server) handleMethod(ctx context.Context, method string, rawParams json
 		return "0x", nil
 
 	case "eth_getTransactionCount":
+		// Pending tag returns accepted open-block nonce; "latest" and numeric block tags resolve to current sealed head (R19, R25).
 		var params []json.RawMessage
 		if err := json.Unmarshal(rawParams, &params); err != nil || len(params) < 1 {
 			return nil, &rpcError{Code: -32602, Message: "invalid params"}
