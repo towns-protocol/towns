@@ -113,11 +113,13 @@ func main() {
 				}()
 			}
 
-			// Background history pruner (event_logs, tx_receipts, blocks older than retentionBlocks)
+			// Background history pruner + stream_nodes tombstone compactor (R18)
 			if retentionBlocks > 0 {
 				go func() {
 					ticker := time.NewTicker(10 * time.Minute)
 					defer ticker.Stop()
+					// Compact tombstones older than 1800 blocks (~1h at 2s) so nodes return to O(log N) range scans.
+					const tombstoneHorizonBlocks = uint64(1800)
 					for {
 						select {
 						case <-ctx.Done():
@@ -125,6 +127,11 @@ func main() {
 						case <-ticker.C:
 							if err := store.PruneOldHistory(ctx, retentionBlocks); err != nil && ctx.Err() == nil {
 								log.Warnw("History prune error", "error", err)
+							}
+							if compacted, err := store.CompactTombstones(ctx, tombstoneHorizonBlocks); err != nil && ctx.Err() == nil {
+								log.Warnw("Tombstone compaction error", "error", err)
+							} else if compacted > 0 {
+								log.Infow("Compacted stream_nodes tombstones", "nodesCompacted", compacted)
 							}
 						}
 					}

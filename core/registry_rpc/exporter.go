@@ -124,9 +124,13 @@ func ExportSnapshot(ctx context.Context, store *Store, abis *ContractABIs, opts 
 	if err != nil {
 		return 0, fmt.Errorf("getAllConfiguration: %w", err)
 	}
-	totalStreams, err := streamReg.GetStreamCount(ctx, readBlockNum)
+	totalStreams, err := streamReg.GetStreamCount(ctx, blockchain.BlockNumber(headNum))
 	if err != nil {
-		return 0, fmt.Errorf("getStreamCount: %w", err)
+		// Fall back to latest if the upstream node doesn't retain startBlock state.
+		totalStreams, err = streamReg.GetStreamCount(ctx, 0)
+		if err != nil {
+			return 0, fmt.Errorf("getStreamCount: %w", err)
+		}
 	}
 
 	// Optional getLastNodeIndex (may revert with Diamond_UnsupportedFunction on older facets).
@@ -677,37 +681,53 @@ func applyUpstreamLogTx(
 				ss := ev.(*river.StreamState)
 				sid := ss.Stream.Id
 				st := ss.Stream.Stream
-				var genHash [32]byte
-				var genMB []byte
-				if st.LastMiniblockNum == 0 {
-					_, gh, gmb, gerr := streamReg.GetStreamWithGenesis(ctx, sid, blockchain.BlockNumber(l.BlockNumber))
-					if gerr != nil {
-						return fmt.Errorf("getStreamWithGenesis %x at block %d: %w", sid, l.BlockNumber, gerr)
-					}
-					genHash = gh
-					genMB = gmb
-				} else {
-					genHash = st.LastMiniblockHash
-				}
+
+				// Check existence BEFORE making any upstream RPC call (R17).
 				var exists bool
 				if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM streams WHERE stream_id = $1)`, sid[:]).Scan(&exists); err != nil {
 					return err
 				}
-				if !exists {
-					var nextIdx int64
-					if err := tx.QueryRow(ctx, `SELECT COALESCE(MAX(idx) + 1, 0) FROM streams`).Scan(&nextIdx); err != nil {
-						return err
-					}
-					if _, err := tx.Exec(ctx, `
-						INSERT INTO streams (idx, stream_id, last_miniblock_hash, last_miniblock_num, reserved0, flags, nodes, genesis_miniblock_hash, genesis_miniblock, created_block, updated_block)
-						VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10)
-					`, nextIdx, sid[:], st.LastMiniblockHash[:], int64(st.LastMiniblockNum), int64(st.Reserved0), int64(st.Flags), encodeAddresses(st.Nodes), genHash[:], genMB, int64(l.BlockNumber)); err != nil {
-						return err
-					}
-					for _, n := range st.Nodes {
-						if err := addStreamNodeTx(ctx, tx, n, sid, l.BlockNumber); err != nil {
-							return err
+				if exists {
+					continue
+				}
+
+				var genHash [32]byte
+				var genMB []byte
+				if st.LastMiniblockNum == 0 {
+					// Try historical block first; fall back to latest if upstream is a non-archive node (R17).
+					_, gh, gmb, gerr := streamReg.GetStreamWithGenesis(ctx, sid, blockchain.BlockNumber(l.BlockNumber))
+					if gerr != nil {
+						latestSt, lgh, lgmb, lerr := streamReg.GetStreamWithGenesis(ctx, sid, 0)
+						if lerr != nil {
+							return fmt.Errorf("getStreamWithGenesis %x (block=%d err=%v, latest err=%w)", sid, l.BlockNumber, gerr, lerr)
 						}
+						genHash = lgh
+						if latestSt.LastMiniblockNum == 0 {
+							genMB = lgmb
+						}
+						// If latest already advanced past mb 0, leaving genMB=nil is safe because
+						// the subsequent LastMiniblockBatchUpdated log clears genesis bytes anyway.
+					} else {
+						genHash = gh
+						genMB = gmb
+					}
+				} else {
+					genHash = st.LastMiniblockHash
+				}
+
+				var nextIdx int64
+				if err := tx.QueryRow(ctx, `SELECT COALESCE(MAX(idx) + 1, 0) FROM streams`).Scan(&nextIdx); err != nil {
+					return err
+				}
+				if _, err := tx.Exec(ctx, `
+					INSERT INTO streams (idx, stream_id, last_miniblock_hash, last_miniblock_num, reserved0, flags, nodes, genesis_miniblock_hash, genesis_miniblock, created_block, updated_block)
+					VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10)
+				`, nextIdx, sid[:], st.LastMiniblockHash[:], int64(st.LastMiniblockNum), int64(st.Reserved0), int64(st.Flags), encodeAddresses(st.Nodes), genHash[:], genMB, int64(l.BlockNumber)); err != nil {
+					return err
+				}
+				for _, n := range st.Nodes {
+					if err := addStreamNodeTx(ctx, tx, n, sid, l.BlockNumber); err != nil {
+						return err
 					}
 				}
 
@@ -776,7 +796,11 @@ func applyUpstreamLogTx(
 		nodeAddr := common.BytesToAddress(l.Topics[1].Bytes())
 		n, err := nodeReg.GetNode(&bind.CallOpts{Context: ctx, BlockNumber: new(big.Int).SetUint64(l.BlockNumber)}, nodeAddr)
 		if err != nil {
-			return err
+			// Fall back to latest on non-archive op-geth nodes (R17).
+			n, err = nodeReg.GetNode(&bind.CallOpts{Context: ctx}, nodeAddr)
+			if err != nil {
+				return err
+			}
 		}
 		_, err = tx.Exec(ctx, `
 			INSERT INTO nodes (node_address, operator, url, status, permanent_index, comet_bft_pub_key)

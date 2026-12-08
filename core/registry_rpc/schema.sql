@@ -74,6 +74,10 @@ CREATE TABLE IF NOT EXISTS stream_nodes (
     PRIMARY KEY (node_address, idx)
 );
 
+-- Idempotent migration for DBs initialized before removed_block was added (R20).
+ALTER TABLE stream_nodes ADD COLUMN IF NOT EXISTS removed_block BIGINT;
+ALTER TABLE stream_nodes DROP CONSTRAINT IF EXISTS stream_nodes_node_address_stream_id_key;
+
 CREATE UNIQUE INDEX IF NOT EXISTS idx_stream_nodes_active
     ON stream_nodes (node_address, stream_id)
     WHERE removed_block IS NULL;
@@ -81,6 +85,11 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_stream_nodes_active
 CREATE INDEX IF NOT EXISTS idx_stream_nodes_removed
     ON stream_nodes (node_address)
     WHERE removed_block IS NOT NULL;
+
+-- Covering index so tombstone OFFSET/LIMIT scans are index-only before joining streams (R18).
+CREATE INDEX IF NOT EXISTS idx_stream_nodes_covering
+    ON stream_nodes (node_address, idx)
+    INCLUDE (stream_id, created_block, removed_block);
 
 -- Stores previous node list on PlacementUpdated blocks so streamplacement's
 -- GetStreamOnBlock(streamId, log.BlockNumber - 1) diff works identically.

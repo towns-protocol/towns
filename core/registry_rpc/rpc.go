@@ -101,6 +101,32 @@ type rpcResponse struct {
 	Error   *rpcError       `json:"error,omitempty"`
 }
 
+// MarshalJSON ensures JSON-RPC 2.0 compliance: success responses always emit "result"
+// (including explicit "result": null for not-found receipts/blocks so go-ethereum returns
+// ethereum.NotFound), while error responses omit "result".
+func (r rpcResponse) MarshalJSON() ([]byte, error) {
+	if r.Error != nil {
+		return json.Marshal(struct {
+			JSONRPC string          `json:"jsonrpc"`
+			ID      json.RawMessage `json:"id"`
+			Error   *rpcError       `json:"error"`
+		}{
+			JSONRPC: r.JSONRPC,
+			ID:      r.ID,
+			Error:   r.Error,
+		})
+	}
+	return json.Marshal(struct {
+		JSONRPC string          `json:"jsonrpc"`
+		ID      json.RawMessage `json:"id"`
+		Result  any             `json:"result"`
+	}{
+		JSONRPC: r.JSONRPC,
+		ID:      r.ID,
+		Result:  r.Result,
+	})
+}
+
 // InternalHandler serves full read+write JSON-RPC + /health + /livez + /metrics for in-cluster services.
 func (s *Server) InternalHandler(promReg prometheus.Gatherer) http.Handler {
 	mux := http.NewServeMux()
@@ -348,7 +374,14 @@ func (s *Server) handleMethod(ctx context.Context, method string, rawParams json
 		if err := json.Unmarshal(params[0], &addrStr); err != nil {
 			return nil, &rpcError{Code: -32602, Message: "invalid address"}
 		}
-		n, err := s.store.GetNonce(ctx, common.HexToAddress(addrStr))
+		includePending := false
+		if len(params) >= 2 && len(params[1]) > 0 {
+			var tag string
+			if err := json.Unmarshal(params[1], &tag); err == nil && strings.EqualFold(tag, "pending") {
+				includePending = true
+			}
+		}
+		n, err := s.store.GetNonce(ctx, common.HexToAddress(addrStr), includePending)
 		if err != nil {
 			return nil, &rpcError{Code: -32603, Message: err.Error()}
 		}

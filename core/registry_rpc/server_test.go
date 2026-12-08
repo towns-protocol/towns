@@ -588,3 +588,298 @@ func TestParseBlockTagAndABIs(t *testing.T) {
 	rev := EncodeRevertString(ErrNotFound)
 	require.Equal(t, []byte{0x08, 0xc3, 0x79, 0xa0}, rev[:4])
 }
+
+// TestSealedVsPendingNonce (R19) verifies eth_getTransactionCount distinguishes
+// "latest" (sealed head) from "pending" (including open-block txs).
+func TestSealedVsPendingNonce(t *testing.T) {
+	ctx := context.Background()
+	store, abis, _ := openTestStore(t)
+
+	const chainID = uint64(550)
+	regAddr := common.HexToAddress("0x1298c03Fde548dc433a452573E36A713b38A0404")
+	ownerKey, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	ownerAddr := crypto.PubkeyToAddress(ownerKey.PublicKey)
+	opAddr := common.HexToAddress("0x0000000000000000000000000000000000000001")
+
+	require.NoError(t, store.EnsureMeta(ctx, chainID, regAddr, ownerAddr, 100, true))
+	srv := NewServer(store, abis, nil, nil)
+	ts := httptest.NewServer(srv.InternalHandler(nil))
+	defer ts.Close()
+
+	client, err := ethclient.DialContext(ctx, ts.URL)
+	require.NoError(t, err)
+	defer client.Close()
+
+	data, err := abis.OperatorABI.Pack("approveOperator", opAddr)
+	require.NoError(t, err)
+	submitSignedTx(t, ctx, client, chainID, ownerKey, regAddr, data)
+
+	latestNonce, err := client.NonceAt(ctx, ownerAddr, nil)
+	require.NoError(t, err)
+	require.Equal(t, uint64(0), latestNonce, "sealed nonce must not include unsealed open-block tx")
+
+	pendingNonce, err := client.PendingNonceAt(ctx, ownerAddr)
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), pendingNonce, "pending nonce must include open-block tx")
+
+	sealed, _, err := store.SealNextBlock(ctx, 0)
+	require.NoError(t, err)
+	require.True(t, sealed)
+
+	latestAfterSeal, err := client.NonceAt(ctx, ownerAddr, nil)
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), latestAfterSeal)
+}
+
+// TestCompactTombstonesAndSubqueryPagination (R18) verifies that tombstoned nodes serve
+// exact pages via the subquery path and return to the dense O(log N) fast path after compaction.
+func TestCompactTombstonesAndSubqueryPagination(t *testing.T) {
+	ctx := context.Background()
+	store, abis, pool := openTestStore(t)
+
+	const chainID = uint64(550)
+	regAddr := common.HexToAddress("0x1298c03Fde548dc433a452573E36A713b38A0404")
+	ownerKey, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	ownerAddr := crypto.PubkeyToAddress(ownerKey.PublicKey)
+	opKey, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	opAddr := crypto.PubkeyToAddress(opKey.PublicKey)
+	node1Key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	node1Addr := crypto.PubkeyToAddress(node1Key.PublicKey)
+	node2Addr := common.HexToAddress("0x0000000000000000000000000000000000000022")
+
+	require.NoError(t, store.EnsureMeta(ctx, chainID, regAddr, ownerAddr, 100, true))
+	srv := NewServer(store, abis, nil, nil)
+	ts := httptest.NewServer(srv.InternalHandler(nil))
+	defer ts.Close()
+
+	client, err := ethclient.DialContext(ctx, ts.URL)
+	require.NoError(t, err)
+	defer client.Close()
+
+	d, _ := abis.OperatorABI.Pack("approveOperator", opAddr)
+	sendAndSealTx(t, ctx, store, client, chainID, ownerKey, regAddr, d)
+	d, _ = abis.ConfigABI.Pack("approveConfigurationManager", ownerAddr)
+	sendAndSealTx(t, ctx, store, client, chainID, ownerKey, regAddr, d)
+	d, _ = abis.NodeABI.Pack("registerNode", node1Addr, "https://n1.test", river.NodeStatus_Operational)
+	sendAndSealTx(t, ctx, store, client, chainID, opKey, regAddr, d)
+	d, _ = abis.NodeABI.Pack("registerNode", node2Addr, "https://n2.test", river.NodeStatus_Operational)
+	sendAndSealTx(t, ctx, store, client, chainID, opKey, regAddr, d)
+
+	// Allocate 5 streams on node1.
+	var sids [5][32]byte
+	for i := 0; i < 5; i++ {
+		sids[i][0] = 0xa1
+		sids[i][1] = byte(i + 1)
+		gh := crypto.Keccak256Hash([]byte{byte(i + 1)})
+		data := river.StreamRegistry.PackAllocateStream(sids[i], []common.Address{node1Addr}, gh, []byte("g"))
+		sendAndSealTx(t, ctx, store, client, chainID, node1Key, regAddr, data)
+	}
+
+	// Move sids[1] and sids[3] off node1 -> creates 2 tombstones.
+	data := river.StreamRegistry.PackSetStreamReplicationFactor([]river.SetStreamReplicationFactor{
+		{StreamId: sids[1], Nodes: []common.Address{node2Addr}, ReplicationFactor: 1},
+		{StreamId: sids[3], Nodes: []common.Address{node2Addr}, ReplicationFactor: 1},
+	})
+	sendAndSealTx(t, ctx, store, client, chainID, ownerKey, regAddr, data)
+
+	hasTomb, err := store.nodeHasTombstones(ctx, node1Addr)
+	require.NoError(t, err)
+	require.True(t, hasTomb)
+
+	// Subquery pagination returns exact remaining 3 streams: sids[0], sids[2], sids[4].
+	page, err := store.GetPaginatedStreamsOnNode(ctx, node1Addr, 1, 3, 0, true)
+	require.NoError(t, err)
+	require.Len(t, page, 2)
+	require.Equal(t, sids[2], page[0].Id)
+	require.Equal(t, sids[4], page[1].Id)
+
+	// Compaction with large retention skips recent tombstones.
+	compacted, err := store.CompactTombstones(ctx, 100)
+	require.NoError(t, err)
+	require.Equal(t, 0, compacted)
+
+	// Seal 3 blocks and compact with retention=1 -> tombstones deleted & idx renumbered 0..2.
+	for i := 0; i < 3; i++ {
+		_, _, err := store.SealNextBlock(ctx, 0)
+		require.NoError(t, err)
+	}
+	compacted, err = store.CompactTombstones(ctx, 1)
+	require.NoError(t, err)
+	require.Equal(t, 1, compacted)
+
+	hasTomb, err = store.nodeHasTombstones(ctx, node1Addr)
+	require.NoError(t, err)
+	require.False(t, hasTomb, "node must return to fast path after compaction")
+
+	var rowCount, maxPlusOne int64
+	require.NoError(t, pool.QueryRow(ctx, `
+		SELECT COUNT(*), COALESCE(MAX(idx) + 1, 0) FROM stream_nodes WHERE node_address = $1
+	`, node1Addr.Bytes()).Scan(&rowCount, &maxPlusOne))
+	require.Equal(t, int64(3), rowCount)
+	require.Equal(t, int64(3), maxPlusOne)
+
+	fastPage, err := store.GetPaginatedStreamsOnNode(ctx, node1Addr, 0, 10, 0, true)
+	require.NoError(t, err)
+	require.Len(t, fastPage, 3)
+	require.Equal(t, sids[0], fastPage[0].Id)
+	require.Equal(t, sids[2], fastPage[1].Id)
+	require.Equal(t, sids[4], fastPage[2].Id)
+}
+
+// TestFollowLogs_MissingTrieNodeFallback (R17) verifies FollowLogs survives a non-archive
+// upstream RPC returning "missing trie node" for historical eth_call blocks.
+func TestFollowLogs_MissingTrieNodeFallback(t *testing.T) {
+	dbURL := os.Getenv("TEST_REGISTRY_DB_URL")
+	if dbURL == "" {
+		t.Skip("set TEST_REGISTRY_DB_URL to run Postgres integration test")
+	}
+
+	ctx := context.Background()
+	abis, err := LoadContractABIs()
+	require.NoError(t, err)
+
+	// Use two isolated schemas in the test DB: src (upstream chain) and dst (follower DB).
+	srcPool, err := pgxpool.New(ctx, dbURL)
+	require.NoError(t, err)
+	defer srcPool.Close()
+
+	_, err = srcPool.Exec(ctx, `DROP SCHEMA IF EXISTS test_src CASCADE; DROP SCHEMA IF EXISTS test_dst CASCADE; CREATE SCHEMA test_src; CREATE SCHEMA test_dst;`)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, _ = srcPool.Exec(context.Background(), `DROP SCHEMA IF EXISTS test_src CASCADE; DROP SCHEMA IF EXISTS test_dst CASCADE;`)
+	})
+
+	openSchema := func(schema string) *pgxpool.Pool {
+		cfg, err := pgxpool.ParseConfig(dbURL)
+		require.NoError(t, err)
+		cfg.ConnConfig.RuntimeParams["search_path"] = schema
+		p, err := pgxpool.NewWithConfig(ctx, cfg)
+		require.NoError(t, err)
+		t.Cleanup(func() { p.Close() })
+		return p
+	}
+
+	srcStore := NewStore(openSchema("test_src"), abis)
+	require.NoError(t, srcStore.InitSchema(ctx))
+	dstStore := NewStore(openSchema("test_dst"), abis)
+	require.NoError(t, dstStore.InitSchema(ctx))
+
+	const chainID = uint64(550)
+	regAddr := common.HexToAddress("0x1298c03Fde548dc433a452573E36A713b38A0404")
+	ownerKey, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	ownerAddr := crypto.PubkeyToAddress(ownerKey.PublicKey)
+	opKey, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	opAddr := crypto.PubkeyToAddress(opKey.PublicKey)
+	nodeKey, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	nodeAddr := crypto.PubkeyToAddress(nodeKey.PublicKey)
+
+	require.NoError(t, srcStore.EnsureMeta(ctx, chainID, regAddr, ownerAddr, 1000, true))
+	srcSrv := NewServer(srcStore, abis, nil, nil)
+	srcHTTP := httptest.NewServer(srcSrv.InternalHandler(nil))
+	defer srcHTTP.Close()
+
+	// Proxy that rejects any eth_call with an explicit historical block tag with "missing trie node".
+	pruningProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req rpcRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if req.Method == "eth_call" {
+			var params []json.RawMessage
+			if err := json.Unmarshal(req.Params, &params); err == nil && len(params) >= 2 {
+				var tag string
+				if err := json.Unmarshal(params[1], &tag); err == nil && strings.HasPrefix(tag, "0x") {
+					writeJSON(w, rpcResponse{
+						JSONRPC: "2.0",
+						ID:      req.ID,
+						Error:   &rpcError{Code: -32000, Message: "missing trie node 0xdeadbeef (path )"},
+					})
+					return
+				}
+			}
+		}
+		raw, _ := json.Marshal(req)
+		resp, err := http.Post(srcHTTP.URL, "application/json", bytes.NewReader(raw))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(mustReadAll(t, resp))
+	}))
+	defer pruningProxy.Close()
+
+	// Initial export at block 1000 (0 streams) through the pruning proxy (--pinned=false).
+	_, err = ExportSnapshot(ctx, dstStore, abis, ExportOptions{
+		RPCURL:       pruningProxy.URL,
+		RegistryAddr: regAddr,
+		Pinned:       false,
+	}, nil)
+	require.NoError(t, err)
+
+	// Now mutate upstream chain (approve operator, register node, allocate mb==0 stream, advance mb 0->1).
+	srcClient, err := ethclient.DialContext(ctx, srcHTTP.URL)
+	require.NoError(t, err)
+	defer srcClient.Close()
+
+	d, _ := abis.OperatorABI.Pack("approveOperator", opAddr)
+	sendAndSealTx(t, ctx, srcStore, srcClient, chainID, ownerKey, regAddr, d)
+	d, _ = abis.NodeABI.Pack("registerNode", nodeAddr, "https://river1.pruned.test", river.NodeStatus_Operational)
+	sendAndSealTx(t, ctx, srcStore, srcClient, chainID, opKey, regAddr, d)
+
+	sidA := [32]byte{0xa1, 0xaa}
+	genA := crypto.Keccak256Hash([]byte("genA"))
+	sendAndSealTx(t, ctx, srcStore, srcClient, chainID, nodeKey, regAddr,
+		river.StreamRegistry.PackAllocateStream(sidA, []common.Address{nodeAddr}, genA, []byte("genesis-A-bytes")))
+
+	sidB := [32]byte{0xa1, 0xbb}
+	genB := crypto.Keccak256Hash([]byte("genB"))
+	sendAndSealTx(t, ctx, srcStore, srcClient, chainID, nodeKey, regAddr,
+		river.StreamRegistry.PackAllocateStream(sidB, []common.Address{nodeAddr}, genB, []byte("genesis-B-bytes")))
+	mb1B := crypto.Keccak256Hash([]byte("mb1B"))
+	sendAndSealTx(t, ctx, srcStore, srcClient, chainID, nodeKey, regAddr,
+		river.StreamRegistry.PackSetStreamLastMiniblockBatch([]river.SetMiniblock{{
+			StreamId:          sidB,
+			PrevMiniBlockHash: genB,
+			LastMiniblockHash: mb1B,
+			LastMiniblockNum:  1,
+		}}))
+
+	// FollowLogs through the pruning proxy MUST succeed via latest fallback!
+	syncedBlock, err := FollowLogs(ctx, dstStore, abis, pruningProxy.URL, regAddr, true, nil)
+	require.NoError(t, err)
+	require.Greater(t, syncedBlock, uint64(1000))
+
+	// Verify node, mb==0 stream (with genesis bytes!), and mb==1 stream (cleared genesis) all synced cleanly.
+	gotNode, err := dstStore.GetNode(ctx, nodeAddr)
+	require.NoError(t, err)
+	require.Equal(t, "https://river1.pruned.test", gotNode.Url)
+
+	gotA, _, genBytesA, err := dstStore.GetStreamWithGenesis(ctx, sidA, 0, true)
+	require.NoError(t, err)
+	require.Equal(t, uint64(0), gotA.LastMiniblockNum)
+	require.Equal(t, []byte("genesis-A-bytes"), genBytesA)
+
+	gotB, _, genBytesB, err := dstStore.GetStreamWithGenesis(ctx, sidB, 0, true)
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), gotB.LastMiniblockNum)
+	require.Equal(t, mb1B, common.Hash(gotB.LastMiniblockHash))
+	require.Empty(t, genBytesB)
+}
+
+func mustReadAll(t *testing.T, resp *http.Response) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	_, err := buf.ReadFrom(resp.Body)
+	require.NoError(t, err)
+	return buf.Bytes()
+}
