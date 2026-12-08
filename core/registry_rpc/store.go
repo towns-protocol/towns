@@ -146,7 +146,7 @@ func (s *Store) GetMeta(ctx context.Context) (*ChainMeta, error) {
 	}, nil
 }
 
-// PromoteAuthoritative bumps the head block to at least minStartBlock and enables writes.
+// PromoteAuthoritative bumps the head block to at least last_synced_block + blockOffset and enables writes.
 func (s *Store) PromoteAuthoritative(ctx context.Context, blockOffset uint64) (uint64, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -219,7 +219,7 @@ func (s *Store) GetBlock(ctx context.Context, num uint64) (*BlockInfo, error) {
 		SELECT block_num, block_hash, created_at FROM blocks WHERE block_num = $1
 	`, int64(num)).Scan(&bnum, &hashBytes, &ts)
 	if errors.Is(err, pgx.ErrNoRows) {
-		// Synthesize deterministic header for historical blocks prior to cutover if requested.
+		// Synthesize deterministic header for historical blocks <= sealed head if pruned/pre-cutover.
 		meta, merr := s.GetMeta(ctx)
 		if merr != nil {
 			return nil, merr
@@ -247,10 +247,10 @@ func (s *Store) GetBlock(ctx context.Context, num uint64) (*BlockInfo, error) {
 	}, nil
 }
 
-// TickBlockIfIdle advances the synthetic block number by 1 if writes are enabled and
-// no block has been produced for at least interval. Uses a transaction-scoped Postgres
-// advisory lock so multiple replicas safely coordinate without double-ticking.
-func (s *Store) TickBlockIfIdle(ctx context.Context, interval time.Duration) (bool, uint64, error) {
+// SealNextBlock seals the current open block (head+1) by inserting a row into blocks
+// when writes are enabled and at least interval has elapsed according to the DB clock.
+// Uses a transaction-scoped advisory lock so multiple replicas coordinate safely.
+func (s *Store) SealNextBlock(ctx context.Context, interval time.Duration) (bool, uint64, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return false, 0, err
@@ -274,13 +274,20 @@ func (s *Store) TickBlockIfIdle(ctx context.Context, interval time.Duration) (bo
 		return false, 0, nil
 	}
 
-	var lastNum int64
-	var lastTS time.Time
-	err = tx.QueryRow(ctx, `SELECT block_num, created_at FROM blocks ORDER BY block_num DESC LIMIT 1`).Scan(&lastNum, &lastTS)
+	var (
+		lastNum int64
+		due     bool
+	)
+	err = tx.QueryRow(ctx, `
+		SELECT block_num, (now() - created_at) >= ($1::bigint * interval '1 microsecond')
+		FROM blocks
+		ORDER BY block_num DESC
+		LIMIT 1
+	`, interval.Microseconds()).Scan(&lastNum, &due)
 	if err != nil {
 		return false, 0, err
 	}
-	if time.Since(lastTS) < interval {
+	if !due {
 		return false, uint64(lastNum), nil
 	}
 
@@ -333,22 +340,34 @@ func encodeAddresses(addrs []common.Address) [][]byte {
 	return out
 }
 
-func (s *Store) IsStream(ctx context.Context, streamID [32]byte, blockNum uint64) (bool, error) {
-	var exists bool
-	var err error
-	if blockNum > 0 {
-		err = s.pool.QueryRow(ctx, `
-			SELECT EXISTS(SELECT 1 FROM streams WHERE stream_id = $1 AND created_block <= $2)
-		`, streamID[:], int64(blockNum)).Scan(&exists)
-	} else {
-		err = s.pool.QueryRow(ctx, `
-			SELECT EXISTS(SELECT 1 FROM streams WHERE stream_id = $1)
-		`, streamID[:]).Scan(&exists)
+func (s *Store) effectiveBlockNum(ctx context.Context, blockNum uint64, isLatest bool) (uint64, error) {
+	if !isLatest {
+		return blockNum, nil
 	}
+	head, err := s.HeadBlock(ctx)
+	if err != nil {
+		return 0, err
+	}
+	return head.Number, nil
+}
+
+func (s *Store) IsStream(ctx context.Context, streamID [32]byte, blockNum uint64, isLatest bool) (bool, error) {
+	effBlock, err := s.effectiveBlockNum(ctx, blockNum, isLatest)
+	if err != nil {
+		return false, err
+	}
+	var exists bool
+	err = s.pool.QueryRow(ctx, `
+		SELECT EXISTS(SELECT 1 FROM streams WHERE stream_id = $1 AND created_block <= $2)
+	`, streamID[:], int64(effBlock)).Scan(&exists)
 	return exists, err
 }
 
-func (s *Store) GetStream(ctx context.Context, streamID [32]byte, blockNum uint64) (river.Stream, error) {
+func (s *Store) GetStream(ctx context.Context, streamID [32]byte, blockNum uint64, isLatest bool) (river.Stream, error) {
+	effBlock, err := s.effectiveBlockNum(ctx, blockNum, isLatest)
+	if err != nil {
+		return river.Stream{}, err
+	}
 	var (
 		mbHash       []byte
 		mbNum        int64
@@ -357,7 +376,7 @@ func (s *Store) GetStream(ctx context.Context, streamID [32]byte, blockNum uint6
 		nodeBytes    [][]byte
 		createdBlock int64
 	)
-	err := s.pool.QueryRow(ctx, `
+	err = s.pool.QueryRow(ctx, `
 		SELECT last_miniblock_hash, last_miniblock_num, reserved0, flags, nodes, created_block
 		FROM streams WHERE stream_id = $1
 	`, streamID[:]).Scan(&mbHash, &mbNum, &reserved0, &flags, &nodeBytes, &createdBlock)
@@ -367,26 +386,24 @@ func (s *Store) GetStream(ctx context.Context, streamID [32]byte, blockNum uint6
 	if err != nil {
 		return river.Stream{}, err
 	}
-	if blockNum > 0 && uint64(createdBlock) > blockNum {
+	if uint64(createdBlock) > effBlock {
 		return river.Stream{}, &RevertError{Reason: ErrNotFound}
 	}
 
-	if blockNum > 0 {
-		var prevNodes [][]byte
-		var prevRes0 int64
-		herr := s.pool.QueryRow(ctx, `
-			SELECT prev_nodes, prev_reserved0
-			FROM stream_placement_history
-			WHERE stream_id = $1 AND block_num > $2
-			ORDER BY block_num ASC
-			LIMIT 1
-		`, streamID[:], int64(blockNum)).Scan(&prevNodes, &prevRes0)
-		if herr == nil {
-			nodeBytes = prevNodes
-			reserved0 = prevRes0
-		} else if !errors.Is(herr, pgx.ErrNoRows) {
-			return river.Stream{}, herr
-		}
+	var prevNodes [][]byte
+	var prevRes0 int64
+	herr := s.pool.QueryRow(ctx, `
+		SELECT prev_nodes, prev_reserved0
+		FROM stream_placement_history
+		WHERE stream_id = $1 AND block_num > $2
+		ORDER BY block_num ASC
+		LIMIT 1
+	`, streamID[:], int64(effBlock)).Scan(&prevNodes, &prevRes0)
+	if herr == nil {
+		nodeBytes = prevNodes
+		reserved0 = prevRes0
+	} else if !errors.Is(herr, pgx.ErrNoRows) {
+		return river.Stream{}, herr
 	}
 
 	var hash32 [32]byte
@@ -404,7 +421,12 @@ func (s *Store) GetStreamWithGenesis(
 	ctx context.Context,
 	streamID [32]byte,
 	blockNum uint64,
+	isLatest bool,
 ) (river.Stream, [32]byte, []byte, error) {
+	effBlock, err := s.effectiveBlockNum(ctx, blockNum, isLatest)
+	if err != nil {
+		return river.Stream{}, [32]byte{}, nil, err
+	}
 	var (
 		mbHash       []byte
 		mbNum        int64
@@ -415,7 +437,7 @@ func (s *Store) GetStreamWithGenesis(
 		genMB        []byte
 		createdBlock int64
 	)
-	err := s.pool.QueryRow(ctx, `
+	err = s.pool.QueryRow(ctx, `
 		SELECT last_miniblock_hash, last_miniblock_num, reserved0, flags, nodes,
 		       genesis_miniblock_hash, genesis_miniblock, created_block
 		FROM streams WHERE stream_id = $1
@@ -426,7 +448,7 @@ func (s *Store) GetStreamWithGenesis(
 	if err != nil {
 		return river.Stream{}, [32]byte{}, nil, err
 	}
-	if blockNum > 0 && uint64(createdBlock) > blockNum {
+	if uint64(createdBlock) > effBlock {
 		return river.Stream{}, [32]byte{}, nil, &RevertError{Reason: ErrNotFound}
 	}
 
@@ -445,33 +467,48 @@ func (s *Store) GetStreamWithGenesis(
 	}, genHash32, genMB, nil
 }
 
-func (s *Store) GetStreamCount(ctx context.Context, blockNum uint64) (uint64, error) {
-	var count int64
-	var err error
-	if blockNum > 0 {
-		// Because streams are append-only and idx is monotonic with created_block,
-		// MAX(idx)+1 where created_block <= blockNum gives the exact count in O(log N).
-		err = s.pool.QueryRow(ctx, `
-			SELECT COALESCE(MAX(idx) + 1, 0) FROM streams WHERE created_block <= $1
-		`, int64(blockNum)).Scan(&count)
-	} else {
-		err = s.pool.QueryRow(ctx, `SELECT COALESCE(MAX(idx) + 1, 0) FROM streams`).Scan(&count)
+func (s *Store) GetStreamCount(ctx context.Context, blockNum uint64, isLatest bool) (uint64, error) {
+	effBlock, err := s.effectiveBlockNum(ctx, blockNum, isLatest)
+	if err != nil {
+		return 0, err
 	}
+	var count int64
+	// Streams are append-only and idx is densely monotonic with created_block.
+	err = s.pool.QueryRow(ctx, `
+		SELECT COALESCE(MAX(idx) + 1, 0) FROM streams WHERE created_block <= $1
+	`, int64(effBlock)).Scan(&count)
 	return uint64(count), err
 }
 
-func (s *Store) GetStreamCountOnNode(ctx context.Context, node common.Address, blockNum uint64) (uint64, error) {
-	var count int64
-	var err error
-	if blockNum > 0 {
-		err = s.pool.QueryRow(ctx, `
-			SELECT COUNT(*) FROM stream_nodes WHERE node_address = $1 AND created_block <= $2
-		`, node.Bytes(), int64(blockNum)).Scan(&count)
-	} else {
-		err = s.pool.QueryRow(ctx, `
-			SELECT COALESCE(MAX(idx) + 1, 0) FROM stream_nodes WHERE node_address = $1
-		`, node.Bytes()).Scan(&count)
+func (s *Store) nodeHasTombstones(ctx context.Context, node common.Address) (bool, error) {
+	var has bool
+	err := s.pool.QueryRow(ctx, `
+		SELECT EXISTS(SELECT 1 FROM stream_nodes WHERE node_address = $1 AND removed_block IS NOT NULL)
+	`, node.Bytes()).Scan(&has)
+	return has, err
+}
+
+func (s *Store) GetStreamCountOnNode(ctx context.Context, node common.Address, blockNum uint64, isLatest bool) (uint64, error) {
+	effBlock, err := s.effectiveBlockNum(ctx, blockNum, isLatest)
+	if err != nil {
+		return 0, err
 	}
+	hasTombstones, err := s.nodeHasTombstones(ctx, node)
+	if err != nil {
+		return 0, err
+	}
+	var count int64
+	if !hasTombstones {
+		err = s.pool.QueryRow(ctx, `
+			SELECT COALESCE(MAX(idx) + 1, 0) FROM stream_nodes
+			WHERE node_address = $1 AND created_block <= $2
+		`, node.Bytes(), int64(effBlock)).Scan(&count)
+		return uint64(count), err
+	}
+	err = s.pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM stream_nodes
+		WHERE node_address = $1 AND created_block <= $2 AND (removed_block IS NULL OR removed_block > $2)
+	`, node.Bytes(), int64(effBlock)).Scan(&count)
 	return uint64(count), err
 }
 
@@ -479,8 +516,13 @@ func (s *Store) GetPaginatedStreams(
 	ctx context.Context,
 	start, stop uint64,
 	blockNum uint64,
+	isLatest bool,
 ) ([]river.StreamWithId, bool, error) {
-	total, err := s.GetStreamCount(ctx, blockNum)
+	effBlock, err := s.effectiveBlockNum(ctx, blockNum, isLatest)
+	if err != nil {
+		return nil, false, err
+	}
+	total, err := s.GetStreamCount(ctx, effBlock, false)
 	if err != nil {
 		return nil, false, err
 	}
@@ -490,22 +532,12 @@ func (s *Store) GetPaginatedStreams(
 	}
 	effectiveStop := min(stop, total)
 
-	var rows pgx.Rows
-	if blockNum > 0 {
-		rows, err = s.pool.Query(ctx, `
-			SELECT stream_id, last_miniblock_hash, last_miniblock_num, reserved0, flags, nodes
-			FROM streams
-			WHERE idx >= $1 AND idx < $2 AND created_block <= $3
-			ORDER BY idx ASC
-		`, int64(start), int64(effectiveStop), int64(blockNum))
-	} else {
-		rows, err = s.pool.Query(ctx, `
-			SELECT stream_id, last_miniblock_hash, last_miniblock_num, reserved0, flags, nodes
-			FROM streams
-			WHERE idx >= $1 AND idx < $2
-			ORDER BY idx ASC
-		`, int64(start), int64(effectiveStop))
-	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT stream_id, last_miniblock_hash, last_miniblock_num, reserved0, flags, nodes
+		FROM streams
+		WHERE idx >= $1 AND idx < $2 AND created_block <= $3
+		ORDER BY idx ASC
+	`, int64(start), int64(effectiveStop), int64(effBlock))
 	if err != nil {
 		return nil, false, err
 	}
@@ -543,30 +575,43 @@ func (s *Store) GetPaginatedStreamsOnNode(
 	node common.Address,
 	start, stop uint64,
 	blockNum uint64,
+	isLatest bool,
 ) ([]river.StreamWithId, error) {
 	if stop <= start {
 		return []river.StreamWithId{}, nil
 	}
-	var (
-		rows pgx.Rows
-		err  error
-	)
-	if blockNum > 0 {
+	effBlock, err := s.effectiveBlockNum(ctx, blockNum, isLatest)
+	if err != nil {
+		return nil, err
+	}
+	hasTombstones, err := s.nodeHasTombstones(ctx, node)
+	if err != nil {
+		return nil, err
+	}
+
+	var rows pgx.Rows
+	if !hasTombstones {
+		// Common case: zero removals on this node -> O(log N) primary-key range scan.
 		rows, err = s.pool.Query(ctx, `
 			SELECT st.stream_id, st.last_miniblock_hash, st.last_miniblock_num, st.reserved0, st.flags, st.nodes
 			FROM stream_nodes sn
 			JOIN streams st ON st.stream_id = sn.stream_id
 			WHERE sn.node_address = $1 AND sn.idx >= $2 AND sn.idx < $3 AND sn.created_block <= $4
 			ORDER BY sn.idx ASC
-		`, node.Bytes(), int64(start), int64(stop), int64(blockNum))
+		`, node.Bytes(), int64(start), int64(stop), int64(effBlock))
 	} else {
+		// Tombstones exist: immutable historical snapshot view at effBlock.
+		limit := stop - start
 		rows, err = s.pool.Query(ctx, `
 			SELECT st.stream_id, st.last_miniblock_hash, st.last_miniblock_num, st.reserved0, st.flags, st.nodes
 			FROM stream_nodes sn
 			JOIN streams st ON st.stream_id = sn.stream_id
-			WHERE sn.node_address = $1 AND sn.idx >= $2 AND sn.idx < $3
+			WHERE sn.node_address = $1
+			  AND sn.created_block <= $2
+			  AND (sn.removed_block IS NULL OR sn.removed_block > $2)
 			ORDER BY sn.idx ASC
-		`, node.Bytes(), int64(start), int64(stop))
+			OFFSET $3 LIMIT $4
+		`, node.Bytes(), int64(effBlock), int64(start), int64(limit))
 	}
 	if err != nil {
 		return nil, err
@@ -797,7 +842,12 @@ func (s *Store) GetNonce(ctx context.Context, addr common.Address) (uint64, erro
 	return uint64(n), err
 }
 
+// GetReceipt returns the transaction receipt ONLY once its block has been sealed (block_num <= head).
 func (s *Store) GetReceipt(ctx context.Context, txHash common.Hash) (*StoredReceipt, error) {
+	head, err := s.HeadBlock(ctx)
+	if err != nil {
+		return nil, err
+	}
 	var (
 		blockNum           int64
 		blockHashBytes     []byte
@@ -807,7 +857,7 @@ func (s *Store) GetReceipt(ctx context.Context, txHash common.Hash) (*StoredRece
 		gasUsed            int64
 		logsJSON           []byte
 	)
-	err := s.pool.QueryRow(ctx, `
+	err = s.pool.QueryRow(ctx, `
 		SELECT block_num, block_hash, tx_index, from_addr, to_addr, status, gas_used, logs_json
 		FROM tx_receipts WHERE tx_hash = $1
 	`, txHash.Bytes()).Scan(&blockNum, &blockHashBytes, &txIdx, &fromBytes, &toBytes, &status, &gasUsed, &logsJSON)
@@ -816,6 +866,9 @@ func (s *Store) GetReceipt(ctx context.Context, txHash common.Hash) (*StoredRece
 	}
 	if err != nil {
 		return nil, err
+	}
+	if uint64(blockNum) > head.Number {
+		return nil, nil
 	}
 	var logs []StoredLog
 	if err := json.Unmarshal(logsJSON, &logs); err != nil {
@@ -840,6 +893,13 @@ func (s *Store) FilterLogs(
 	addresses []common.Address,
 	topics [][]common.Hash,
 ) ([]StoredLog, error) {
+	head, err := s.HeadBlock(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if toBlock > head.Number {
+		toBlock = head.Number
+	}
 	if fromBlock > toBlock {
 		return []StoredLog{}, nil
 	}
@@ -920,7 +980,8 @@ func (s *Store) FilterLogs(
 // --- Transactional Write Execution ---
 
 // ExecuteSignedTx verifies signature + nonce, executes the decoded RiverRegistry write method
-// atomically in a new block, persists event_logs & tx_receipt, and returns the tx hash.
+// into the current open pending block (head+1), persists event_logs & tx_receipt, and returns
+// the tx hash. The block becomes visible to readers once SealNextBlock seals head+1 on the 2s cadence.
 func (s *Store) ExecuteSignedTx(ctx context.Context, rawTxBytes []byte) (common.Hash, error) {
 	tx := new(types.Transaction)
 	if err := tx.UnmarshalBinary(rawTxBytes); err != nil {
@@ -928,10 +989,12 @@ func (s *Store) ExecuteSignedTx(ctx context.Context, rawTxBytes []byte) (common.
 	}
 	txHash := tx.Hash()
 
-	// Idempotent replay check: if already mined, return txHash directly.
-	if existing, err := s.GetReceipt(ctx, txHash); err != nil {
+	// Idempotent replay check (including already-accepted txs in the open block).
+	var alreadyRecorded bool
+	if err := s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM tx_receipts WHERE tx_hash = $1)`, txHash.Bytes()).Scan(&alreadyRecorded); err != nil {
 		return common.Hash{}, err
-	} else if existing != nil {
+	}
+	if alreadyRecorded {
 		return txHash, nil
 	}
 
@@ -970,7 +1033,7 @@ func (s *Store) ExecuteSignedTx(ctx context.Context, rawTxBytes []byte) (common.
 	}
 	defer pgTx.Rollback(ctx)
 
-	// Serialize block allocation + nonce check under row lock on chain_meta.
+	// Serialize open-block writes and block sealing under row lock on chain_meta.
 	var chainID int64
 	var ownerBytes []byte
 	var lastNodeIdx int32
@@ -985,7 +1048,15 @@ func (s *Store) ExecuteSignedTx(ctx context.Context, rawTxBytes []byte) (common.
 		return common.Hash{}, errors.New("registry writes are disabled")
 	}
 
-	// Check & advance sender nonce.
+	// Re-check idempotency inside lock.
+	if err := pgTx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM tx_receipts WHERE tx_hash = $1)`, txHash.Bytes()).Scan(&alreadyRecorded); err != nil {
+		return common.Hash{}, err
+	}
+	if alreadyRecorded {
+		return txHash, nil
+	}
+
+	// Check sender nonce.
 	var curNonce int64
 	err = pgTx.QueryRow(ctx, `SELECT nonce FROM nonces WHERE address = $1 FOR UPDATE`, sender.Bytes()).Scan(&curNonce)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -1000,33 +1071,28 @@ func (s *Store) ExecuteSignedTx(ctx context.Context, rawTxBytes []byte) (common.
 		return common.Hash{}, fmt.Errorf("nonce too high: got %d, want %d", tx.Nonce(), curNonce)
 	}
 
-	var curHead int64
-	if err := pgTx.QueryRow(ctx, `SELECT COALESCE(MAX(block_num), 0) FROM blocks`).Scan(&curHead); err != nil {
+	// Write into the open pending block (sealedHead + 1); do NOT insert into blocks yet.
+	var sealedHead int64
+	if err := pgTx.QueryRow(ctx, `SELECT COALESCE(MAX(block_num), 0) FROM blocks`).Scan(&sealedHead); err != nil {
 		return common.Hash{}, err
 	}
-	newBlockNum := uint64(curHead + 1)
-	newBlockHash := ComputeSyntheticBlockHash(uint64(chainID), newBlockNum)
+	openBlockNum := uint64(sealedHead + 1)
+	openBlockHash := ComputeSyntheticBlockHash(uint64(chainID), openBlockNum)
 
-	if _, err := pgTx.Exec(ctx, `
-		INSERT INTO blocks (block_num, block_hash, created_at) VALUES ($1, $2, now())
-	`, int64(newBlockNum), newBlockHash.Bytes()); err != nil {
+	var txIndex int32
+	if err := pgTx.QueryRow(ctx, `SELECT COALESCE(MAX(tx_index) + 1, 0) FROM tx_receipts WHERE block_num = $1`, int64(openBlockNum)).Scan(&txIndex); err != nil {
+		return common.Hash{}, err
+	}
+	var baseLogIndex int32
+	if err := pgTx.QueryRow(ctx, `SELECT COALESCE(MAX(log_index) + 1, 0) FROM event_logs WHERE block_num = $1`, int64(openBlockNum)).Scan(&baseLogIndex); err != nil {
 		return common.Hash{}, err
 	}
 
-	// Execute method inside a SAVEPOINT so a Solidity revert still mines a status=0 receipt
-	// and consumes the sender's nonce, matching EVM semantics (or returns RevertError).
+	// On Solidity revert, rollback the SQL transaction and return the RevertError directly
+	// without advancing sender nonce (matching go-ethereum EstimateGas/txpool rejection behavior).
 	ownerAddr := common.BytesToAddress(ownerBytes)
-	emittedLogs, execErr := s.execWriteMethodTx(ctx, pgTx, binding, calldata[4:], sender, ownerAddr, meta.RegistryAddress, newBlockNum, uint32(lastNodeIdx))
-
-	var status uint64 = 1
+	emittedLogs, execErr := s.execWriteMethodTx(ctx, pgTx, binding, calldata[4:], sender, ownerAddr, meta.RegistryAddress, openBlockNum, uint32(lastNodeIdx))
 	if execErr != nil {
-		var rev *RevertError
-		if errors.As(execErr, &rev) {
-			// Match go-ethereum eth_sendRawTransaction / receipt behavior:
-			// Return the revert error directly without advancing state (just like EstimateGas failure),
-			// so callers get immediate revert reasons instead of silently losing state.
-			return common.Hash{}, rev
-		}
 		return common.Hash{}, execErr
 	}
 
@@ -1050,16 +1116,17 @@ func (s *Store) ExecuteSignedTx(ctx context.Context, rawTxBytes []byte) (common.
 			t2 = l.Topic2.Bytes()
 			topics = append(topics, *l.Topic2)
 		}
+		logIdx := baseLogIndex + int32(i)
 		if _, err := pgTx.Exec(ctx, `
 			INSERT INTO event_logs (block_num, tx_index, log_index, tx_hash, address, topic0, topic1, topic2, data)
-			VALUES ($1, 0, $2, $3, $4, $5, $6, $7, $8)
-		`, int64(newBlockNum), i, txHash.Bytes(), l.Address.Bytes(), l.Topic0.Bytes(), t1, t2, l.Data); err != nil {
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		`, int64(openBlockNum), txIndex, logIdx, txHash.Bytes(), l.Address.Bytes(), l.Topic0.Bytes(), t1, t2, l.Data); err != nil {
 			return common.Hash{}, err
 		}
 		storedLogs[i] = StoredLog{
-			BlockNum: newBlockNum,
-			TxIndex:  0,
-			LogIndex: uint(i),
+			BlockNum: openBlockNum,
+			TxIndex:  uint(txIndex),
+			LogIndex: uint(logIdx),
 			TxHash:   txHash,
 			Address:  l.Address,
 			Topics:   topics,
@@ -1073,8 +1140,8 @@ func (s *Store) ExecuteSignedTx(ctx context.Context, rawTxBytes []byte) (common.
 	}
 	if _, err := pgTx.Exec(ctx, `
 		INSERT INTO tx_receipts (tx_hash, block_num, block_hash, tx_index, from_addr, to_addr, status, gas_used, logs_json)
-		VALUES ($1, $2, $3, 0, $4, $5, $6, 21000, $7)
-	`, txHash.Bytes(), int64(newBlockNum), newBlockHash.Bytes(), sender.Bytes(), meta.RegistryAddress.Bytes(), int16(status), logsJSON); err != nil {
+		VALUES ($1, $2, $3, $4, $5, $6, 1, 21000, $7)
+	`, txHash.Bytes(), int64(openBlockNum), openBlockHash.Bytes(), txIndex, sender.Bytes(), meta.RegistryAddress.Bytes(), logsJSON); err != nil {
 		return common.Hash{}, err
 	}
 
@@ -1120,7 +1187,7 @@ func (s *Store) requireConfigManagerTx(ctx context.Context, tx pgx.Tx, addr comm
 func addStreamNodeTx(ctx context.Context, tx pgx.Tx, node common.Address, streamID [32]byte, blockNum uint64) error {
 	var exists bool
 	if err := tx.QueryRow(ctx, `
-		SELECT EXISTS(SELECT 1 FROM stream_nodes WHERE node_address = $1 AND stream_id = $2)
+		SELECT EXISTS(SELECT 1 FROM stream_nodes WHERE node_address = $1 AND stream_id = $2 AND removed_block IS NULL)
 	`, node.Bytes(), streamID[:]).Scan(&exists); err != nil {
 		return err
 	}
@@ -1134,54 +1201,20 @@ func addStreamNodeTx(ctx context.Context, tx pgx.Tx, node common.Address, stream
 		return err
 	}
 	_, err := tx.Exec(ctx, `
-		INSERT INTO stream_nodes (node_address, idx, stream_id, created_block)
-		VALUES ($1, $2, $3, $4)
+		INSERT INTO stream_nodes (node_address, idx, stream_id, created_block, removed_block)
+		VALUES ($1, $2, $3, $4, NULL)
 	`, node.Bytes(), nextIdx, streamID[:], int64(blockNum))
 	return err
 }
 
-// removeStreamNodeTx performs swap-and-pop deletion to keep (node_address, idx) densely 0..count-1.
-func removeStreamNodeTx(ctx context.Context, tx pgx.Tx, node common.Address, streamID [32]byte) error {
-	var removedIdx int64
-	err := tx.QueryRow(ctx, `
-		SELECT idx FROM stream_nodes WHERE node_address = $1 AND stream_id = $2
-	`, node.Bytes(), streamID[:]).Scan(&removedIdx)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-
-	var maxIdx int64
-	if err := tx.QueryRow(ctx, `
-		SELECT MAX(idx) FROM stream_nodes WHERE node_address = $1
-	`, node.Bytes()).Scan(&maxIdx); err != nil {
-		return err
-	}
-
-	if removedIdx == maxIdx {
-		_, err = tx.Exec(ctx, `
-			DELETE FROM stream_nodes WHERE node_address = $1 AND idx = $2
-		`, node.Bytes(), removedIdx)
-		return err
-	}
-
-	// Delete the tail row first (releasing its UNIQUE (node_address, stream_id) constraint),
-	// then move its payload into removedIdx.
-	var tailStreamID []byte
-	var tailCreatedBlock int64
-	if err := tx.QueryRow(ctx, `
-		DELETE FROM stream_nodes WHERE node_address = $1 AND idx = $2
-		RETURNING stream_id, created_block
-	`, node.Bytes(), maxIdx).Scan(&tailStreamID, &tailCreatedBlock); err != nil {
-		return err
-	}
-	_, err = tx.Exec(ctx, `
+// removeStreamNodeTx marks the active row with removed_block = blockNum so historical
+// blockNum snapshots stay immutable (never mutating idx of remaining rows).
+func removeStreamNodeTx(ctx context.Context, tx pgx.Tx, node common.Address, streamID [32]byte, blockNum uint64) error {
+	_, err := tx.Exec(ctx, `
 		UPDATE stream_nodes
-		SET stream_id = $1, created_block = $2
-		WHERE node_address = $3 AND idx = $4
-	`, tailStreamID, tailCreatedBlock, node.Bytes(), removedIdx)
+		SET removed_block = $1
+		WHERE node_address = $2 AND stream_id = $3 AND removed_block IS NULL
+	`, int64(blockNum), node.Bytes(), streamID[:])
 	return err
 }
 
@@ -1453,7 +1486,6 @@ func (s *Store) execWriteMethodTx(
 			}
 		}
 
-		// Save previous placement for blockNum-1 queries.
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO stream_placement_history (stream_id, block_num, prev_nodes, prev_reserved0)
 			VALUES ($1, $2, $3, $4)
@@ -1542,7 +1574,7 @@ func (s *Store) execWriteMethodTx(
 		`, encodeAddresses(nodes), int64(newRes0), int64(blockNum), streamID[:]); err != nil {
 			return nil, err
 		}
-		if err := removeStreamNodeTx(ctx, tx, nodeAddr, streamID); err != nil {
+		if err := removeStreamNodeTx(ctx, tx, nodeAddr, streamID, blockNum); err != nil {
 			return nil, err
 		}
 
@@ -1605,7 +1637,7 @@ func (s *Store) execWriteMethodTx(
 			}
 
 			for _, oldN := range decodeAddresses(oldNodeBytes) {
-				if err := removeStreamNodeTx(ctx, tx, oldN, req.StreamId); err != nil {
+				if err := removeStreamNodeTx(ctx, tx, oldN, req.StreamId, blockNum); err != nil {
 					return nil, err
 				}
 			}

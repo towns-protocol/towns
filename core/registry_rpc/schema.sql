@@ -10,6 +10,8 @@ CREATE TABLE IF NOT EXISTS chain_meta (
     last_synced_block BIGINT NOT NULL DEFAULT 0
 );
 
+-- Contains ONLY sealed blocks. Writes target the open block (MAX(block_num) + 1)
+-- until the 2s block ticker seals it by inserting a row here.
 CREATE TABLE IF NOT EXISTS blocks (
     block_num BIGINT PRIMARY KEY,
     block_hash BYTEA NOT NULL,
@@ -43,7 +45,7 @@ CREATE TABLE IF NOT EXISTS config_settings (
 );
 
 -- Dense 0-based idx guarantees O(log N) range scans for getPaginatedStreams(start, stop)
--- across millions of rows with zero OFFSET scans.
+-- across millions of rows with zero OFFSET scans (streams are append-only).
 CREATE TABLE IF NOT EXISTS streams (
     idx BIGINT NOT NULL UNIQUE,
     stream_id BYTEA PRIMARY KEY,
@@ -60,16 +62,25 @@ CREATE TABLE IF NOT EXISTS streams (
 
 CREATE INDEX IF NOT EXISTS idx_streams_created_block ON streams (created_block);
 
--- Dense 0-based idx per node (maintained via swap-and-pop on removal, mirroring Solidity EnumerableSet)
--- guarantees O(log N) range scans for getPaginatedStreamsOnNode(node, start, stop).
+-- Append-only per-node reverse index with removed_block tombstones so historical
+-- blockNum snapshots remain immutable during multi-minute startup scans.
+-- When a node has no tombstones (common case), idx is dense 0..count-1 for O(log N) range scans.
 CREATE TABLE IF NOT EXISTS stream_nodes (
     node_address BYTEA NOT NULL,
     idx BIGINT NOT NULL,
     stream_id BYTEA NOT NULL,
     created_block BIGINT NOT NULL,
-    PRIMARY KEY (node_address, idx),
-    UNIQUE (node_address, stream_id)
+    removed_block BIGINT,
+    PRIMARY KEY (node_address, idx)
 );
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_stream_nodes_active
+    ON stream_nodes (node_address, stream_id)
+    WHERE removed_block IS NULL;
+
+CREATE INDEX IF NOT EXISTS idx_stream_nodes_removed
+    ON stream_nodes (node_address)
+    WHERE removed_block IS NOT NULL;
 
 -- Stores previous node list on PlacementUpdated blocks so streamplacement's
 -- GetStreamOnBlock(streamId, log.BlockNumber - 1) diff works identically.

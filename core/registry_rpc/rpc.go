@@ -101,11 +101,12 @@ type rpcResponse struct {
 	Error   *rpcError       `json:"error,omitempty"`
 }
 
-// InternalHandler serves full read+write JSON-RPC + /health + /metrics for in-cluster services.
+// InternalHandler serves full read+write JSON-RPC + /health + /livez + /metrics for in-cluster services.
 func (s *Server) InternalHandler(promReg prometheus.Gatherer) http.Handler {
 	mux := http.NewServeMux()
 	rpcH := s.makeRPCHandler(false, "internal")
 	mux.HandleFunc("/health", s.handleHealth)
+	mux.HandleFunc("/livez", s.handleLivez)
 	if promReg != nil {
 		mux.Handle("/metrics", promhttp.HandlerFor(promReg, promhttp.HandlerOpts{}))
 	}
@@ -114,15 +115,22 @@ func (s *Server) InternalHandler(promReg prometheus.Gatherer) http.Handler {
 	return mux
 }
 
-// PublicHandler serves strictly read-only JSON-RPC + /health for external clients
+// PublicHandler serves strictly read-only JSON-RPC + /health + /livez for external clients
 // (mainnet.rpc.towns.com and mainnet.rpc.river.build).
 func (s *Server) PublicHandler() http.Handler {
 	mux := http.NewServeMux()
 	rpcH := s.makeRPCHandler(true, "public")
 	mux.HandleFunc("/health", s.handleHealth)
+	mux.HandleFunc("/livez", s.handleLivez)
 	mux.Handle("/", rpcH)
 	mux.Handle("/http", rpcH)
 	return mux
+}
+
+// handleLivez checks process liveness only (no DB query) so transient Cloud SQL blips don't restart pods.
+func (s *Server) handleLivez(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write([]byte(`{"status":"alive"}`))
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -270,12 +278,12 @@ func (s *Server) handleMethod(ctx context.Context, method string, rawParams json
 		if err := json.Unmarshal(rawParams, &params); err != nil || len(params) < 1 {
 			return nil, &rpcError{Code: -32602, Message: "invalid params"}
 		}
-		bnum, err := parseBlockTag(params[0])
+		bnum, isLatest, err := parseBlockTag(params[0])
 		if err != nil {
 			return nil, &rpcError{Code: -32602, Message: err.Error()}
 		}
 		var blk *BlockInfo
-		if bnum == 0 {
+		if isLatest {
 			blk, err = s.store.HeadBlock(ctx)
 		} else {
 			blk, err = s.store.GetBlock(ctx, bnum)
@@ -432,25 +440,23 @@ func (s *Server) handleGetLogs(ctx context.Context, rawParams json.RawMessage, c
 
 	fromBlock := head.Number
 	if len(filter.FromBlock) > 0 && string(filter.FromBlock) != "null" {
-		b, err := parseBlockTag(filter.FromBlock)
+		b, isLatest, err := parseBlockTag(filter.FromBlock)
 		if err != nil {
 			return nil, &rpcError{Code: -32602, Message: err.Error()}
 		}
-		if b > 0 {
+		if !isLatest {
 			fromBlock = b
-		} else if strings.Contains(string(filter.FromBlock), "earliest") {
-			fromBlock = 0
 		}
 	}
 
 	toBlock := head.Number
 	if len(filter.ToBlock) > 0 && string(filter.ToBlock) != "null" {
-		b, err := parseBlockTag(filter.ToBlock)
+		b, isLatest, err := parseBlockTag(filter.ToBlock)
 		if err != nil {
 			return nil, &rpcError{Code: -32602, Message: err.Error()}
 		}
-		if b > 0 {
-			toBlock = b
+		if !isLatest {
+			toBlock = min(b, head.Number)
 		}
 	}
 
@@ -538,8 +544,9 @@ func (s *Server) handleEthCall(ctx context.Context, rawParams json.RawMessage, m
 	}
 
 	var blockNum uint64
+	isLatest := true
 	if len(params) >= 2 && len(params[1]) > 0 && string(params[1]) != "null" {
-		blockNum, err = parseBlockTag(params[1])
+		blockNum, isLatest, err = parseBlockTag(params[1])
 		if err != nil {
 			return nil, &rpcError{Code: -32602, Message: err.Error()}
 		}
@@ -565,7 +572,7 @@ func (s *Server) handleEthCall(ctx context.Context, rawParams json.RawMessage, m
 		return nil, &rpcError{Code: -32602, Message: "abi decode error: " + err.Error()}
 	}
 
-	packed, callErr := s.execReadMethod(ctx, binding, vals, blockNum, meta)
+	packed, callErr := s.execReadMethod(ctx, binding, vals, blockNum, isLatest, meta)
 	if callErr != nil {
 		var rev *RevertError
 		if errors.As(callErr, &rev) {
@@ -581,40 +588,41 @@ func (s *Server) execReadMethod(
 	binding *MethodBinding,
 	vals []any,
 	blockNum uint64,
+	isLatest bool,
 	meta *ChainMeta,
 ) ([]byte, error) {
 	switch binding.Method.Name {
 	// StreamRegistry
 	case "isStream":
-		ok, err := s.store.IsStream(ctx, vals[0].([32]byte), blockNum)
+		ok, err := s.store.IsStream(ctx, vals[0].([32]byte), blockNum, isLatest)
 		if err != nil {
 			return nil, err
 		}
 		return binding.Method.Outputs.Pack(ok)
 
 	case "getStream":
-		st, err := s.store.GetStream(ctx, vals[0].([32]byte), blockNum)
+		st, err := s.store.GetStream(ctx, vals[0].([32]byte), blockNum, isLatest)
 		if err != nil {
 			return nil, err
 		}
 		return binding.Method.Outputs.Pack(st)
 
 	case "getStreamWithGenesis":
-		st, genHash, genMB, err := s.store.GetStreamWithGenesis(ctx, vals[0].([32]byte), blockNum)
+		st, genHash, genMB, err := s.store.GetStreamWithGenesis(ctx, vals[0].([32]byte), blockNum, isLatest)
 		if err != nil {
 			return nil, err
 		}
 		return binding.Method.Outputs.Pack(st, genHash, genMB)
 
 	case "getStreamCount":
-		c, err := s.store.GetStreamCount(ctx, blockNum)
+		c, err := s.store.GetStreamCount(ctx, blockNum, isLatest)
 		if err != nil {
 			return nil, err
 		}
 		return binding.Method.Outputs.Pack(new(big.Int).SetUint64(c))
 
 	case "getStreamCountOnNode":
-		c, err := s.store.GetStreamCountOnNode(ctx, vals[0].(common.Address), blockNum)
+		c, err := s.store.GetStreamCountOnNode(ctx, vals[0].(common.Address), blockNum, isLatest)
 		if err != nil {
 			return nil, err
 		}
@@ -623,7 +631,7 @@ func (s *Server) execReadMethod(
 	case "getPaginatedStreams":
 		start := vals[0].(*big.Int).Uint64()
 		stop := vals[1].(*big.Int).Uint64()
-		list, lastPage, err := s.store.GetPaginatedStreams(ctx, start, stop, blockNum)
+		list, lastPage, err := s.store.GetPaginatedStreams(ctx, start, stop, blockNum, isLatest)
 		if err != nil {
 			return nil, err
 		}
@@ -633,7 +641,7 @@ func (s *Server) execReadMethod(
 		nodeAddr := vals[0].(common.Address)
 		start := vals[1].(*big.Int).Uint64()
 		stop := vals[2].(*big.Int).Uint64()
-		list, err := s.store.GetPaginatedStreamsOnNode(ctx, nodeAddr, start, stop, blockNum)
+		list, err := s.store.GetPaginatedStreamsOnNode(ctx, nodeAddr, start, stop, blockNum, isLatest)
 		if err != nil {
 			return nil, err
 		}
@@ -772,10 +780,10 @@ func formatReceiptJSON(rec *StoredReceipt, chainID uint64) map[string]any {
 	}
 }
 
-func parseBlockTag(raw json.RawMessage) (uint64, error) {
+func parseBlockTag(raw json.RawMessage) (uint64, bool, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || string(trimmed) == "null" {
-		return 0, nil
+		return 0, true, nil
 	}
 	// Handle EIP-1898 {"blockNumber": "0x..."}
 	if trimmed[0] == '{' {
@@ -783,27 +791,29 @@ func parseBlockTag(raw json.RawMessage) (uint64, error) {
 			BlockNumber string `json:"blockNumber"`
 		}
 		if err := json.Unmarshal(trimmed, &obj); err != nil {
-			return 0, err
+			return 0, false, err
 		}
 		return parseBlockString(obj.BlockNumber)
 	}
 	var s string
 	if err := json.Unmarshal(trimmed, &s); err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	return parseBlockString(s)
 }
 
-func parseBlockString(s string) (uint64, error) {
+func parseBlockString(s string) (uint64, bool, error) {
 	switch strings.ToLower(s) {
-	case "", "latest", "pending", "safe", "finalized", "earliest":
-		return 0, nil
+	case "", "latest", "pending", "safe", "finalized":
+		return 0, true, nil
+	case "earliest":
+		return 0, false, nil
 	}
 	v, err := hexutil.DecodeUint64(s)
 	if err != nil {
-		return 0, fmt.Errorf("invalid block tag %q: %w", s, err)
+		return 0, false, fmt.Errorf("invalid block tag %q: %w", s, err)
 	}
-	return v, nil
+	return v, false, nil
 }
 
 func convertABIValue(src any, dst any) error {

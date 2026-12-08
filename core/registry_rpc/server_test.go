@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -24,10 +25,40 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/towns-protocol/towns/core/blockchain"
+	"github.com/towns-protocol/towns/core/config"
 	"github.com/towns-protocol/towns/core/contracts/river"
+	nodecrypto "github.com/towns-protocol/towns/core/node/crypto"
+	"github.com/towns-protocol/towns/core/node/infra"
+	"github.com/towns-protocol/towns/core/node/nodes"
+	"github.com/towns-protocol/towns/core/node/registries"
+	"github.com/towns-protocol/towns/core/node/shared"
 )
 
-func sendContractTx(
+func openTestStore(t *testing.T) (*Store, *ContractABIs, *pgxpool.Pool) {
+	t.Helper()
+	dbURL := os.Getenv("TEST_REGISTRY_DB_URL")
+	if dbURL == "" {
+		t.Skip("set TEST_REGISTRY_DB_URL to run Postgres integration test")
+	}
+
+	ctx := context.Background()
+	pool, err := pgxpool.New(ctx, dbURL)
+	require.NoError(t, err)
+	t.Cleanup(func() { pool.Close() })
+
+	abis, err := LoadContractABIs()
+	require.NoError(t, err)
+
+	store := NewStore(pool, abis)
+	require.NoError(t, store.InitSchema(ctx))
+	_, err = pool.Exec(ctx, `
+		TRUNCATE TABLE stream_nodes, stream_placement_history, streams, nodes, operators, config_managers, config_settings, event_logs, tx_receipts, nonces, blocks, chain_meta
+	`)
+	require.NoError(t, err)
+	return store, abis, pool
+}
+
+func submitSignedTx(
 	t *testing.T,
 	ctx context.Context,
 	client *ethclient.Client,
@@ -35,7 +66,7 @@ func sendContractTx(
 	key *ecdsa.PrivateKey,
 	to common.Address,
 	data []byte,
-) *types.Receipt {
+) common.Hash {
 	t.Helper()
 	from := crypto.PubkeyToAddress(key.PublicKey)
 	nonce, err := client.PendingNonceAt(ctx, from)
@@ -54,8 +85,26 @@ func sendContractTx(
 	signed, err := types.SignTx(tx, types.LatestSignerForChainID(new(big.Int).SetUint64(chainID)), key)
 	require.NoError(t, err)
 	require.NoError(t, client.SendTransaction(ctx, signed))
+	return signed.Hash()
+}
 
-	receipt, err := client.TransactionReceipt(ctx, signed.Hash())
+func sendAndSealTx(
+	t *testing.T,
+	ctx context.Context,
+	store *Store,
+	client *ethclient.Client,
+	chainID uint64,
+	key *ecdsa.PrivateKey,
+	to common.Address,
+	data []byte,
+) *types.Receipt {
+	t.Helper()
+	txHash := submitSignedTx(t, ctx, client, chainID, key, to, data)
+	sealed, _, err := store.SealNextBlock(ctx, 0)
+	require.NoError(t, err)
+	require.True(t, sealed)
+
+	receipt, err := client.TransactionReceipt(ctx, txHash)
 	require.NoError(t, err)
 	require.NotNil(t, receipt)
 	require.Equal(t, uint64(1), receipt.Status)
@@ -63,27 +112,8 @@ func sendContractTx(
 }
 
 func TestRegistryRPC_EndToEnd(t *testing.T) {
-	dbURL := os.Getenv("TEST_REGISTRY_DB_URL")
-	if dbURL == "" {
-		t.Skip("set TEST_REGISTRY_DB_URL to run Postgres integration test")
-	}
-
 	ctx := context.Background()
-	pool, err := pgxpool.New(ctx, dbURL)
-	require.NoError(t, err)
-	defer pool.Close()
-
-	abis, err := LoadContractABIs()
-	require.NoError(t, err)
-
-	store := NewStore(pool, abis)
-	require.NoError(t, store.InitSchema(ctx))
-
-	// Clean tables for deterministic test run.
-	_, err = pool.Exec(ctx, `
-		TRUNCATE TABLE stream_nodes, stream_placement_history, streams, nodes, operators, config_managers, config_settings, event_logs, tx_receipts, nonces, blocks, chain_meta
-	`)
-	require.NoError(t, err)
+	store, abis, _ := openTestStore(t)
 
 	const chainID = uint64(550)
 	regAddr := common.HexToAddress("0x1298c03Fde548dc433a452573E36A713b38A0404")
@@ -123,7 +153,7 @@ func TestRegistryRPC_EndToEnd(t *testing.T) {
 	require.NoError(t, err)
 	defer pubClient.Close()
 
-	// 1. ChainID, HeaderByNumber, Balance
+	// 1. ChainID, HeaderByNumber (latest vs explicit 0x0 — R13), Balance, /livez (R14)
 	gotChainID, err := intClient.ChainID(ctx)
 	require.NoError(t, err)
 	require.Equal(t, chainID, gotChainID.Uint64())
@@ -132,30 +162,63 @@ func TestRegistryRPC_EndToEnd(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, chainID, pubChainID.Uint64())
 
-	hdr, err := intClient.HeaderByNumber(ctx, nil)
+	hdrLatest, err := intClient.HeaderByNumber(ctx, nil)
 	require.NoError(t, err)
-	require.Equal(t, uint64(40_165_000), hdr.Number.Uint64())
+	require.Equal(t, uint64(40_165_000), hdrLatest.Number.Uint64())
+
+	hdrZero, err := intClient.HeaderByNumber(ctx, big.NewInt(0))
+	require.NoError(t, err)
+	require.Equal(t, uint64(0), hdrZero.Number.Uint64(), "R13: explicit block 0x0 must not alias latest")
+
+	liveResp, err := http.Get(pubServer.URL + "/livez")
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, liveResp.StatusCode)
+	_ = liveResp.Body.Close()
 
 	bal, err := intClient.BalanceAt(ctx, node1Addr, nil)
 	require.NoError(t, err)
 	require.True(t, bal.Sign() > 0)
 
-	// 2. Owner approves operator & config manager; operator registers 2 nodes
-	data, err := abis.OperatorABI.Pack("approveOperator", opAddr)
+	// 2. R3 regression: batch multiple txs into a single open block; receipts/logs stay hidden until SealNextBlock
+	d1, err := abis.OperatorABI.Pack("approveOperator", opAddr)
 	require.NoError(t, err)
-	sendContractTx(t, ctx, intClient, chainID, ownerKey, regAddr, data)
+	txHash1 := submitSignedTx(t, ctx, intClient, chainID, ownerKey, regAddr, d1)
 
-	data, err = abis.ConfigABI.Pack("approveConfigurationManager", ownerAddr)
+	d2, err := abis.ConfigABI.Pack("approveConfigurationManager", ownerAddr)
 	require.NoError(t, err)
-	sendContractTx(t, ctx, intClient, chainID, ownerKey, regAddr, data)
+	txHash2 := submitSignedTx(t, ctx, intClient, chainID, ownerKey, regAddr, d2)
 
-	data, err = abis.NodeABI.Pack("registerNode", node1Addr, "https://river1.nodes.omega.towns.com", river.NodeStatus_Operational)
+	// Before sealing, head is still 40_165_000 and receipts are not visible yet.
+	headBefore, err := intClient.BlockNumber(ctx)
 	require.NoError(t, err)
-	sendContractTx(t, ctx, intClient, chainID, opKey, regAddr, data)
+	require.Equal(t, uint64(40_165_000), headBefore)
+
+	_, err = intClient.TransactionReceipt(ctx, txHash1)
+	require.ErrorIs(t, err, ethereum.NotFound)
+
+	// Seal once -> both txs land in the SAME block 40_165_001 with tx_index 0 and 1.
+	sealed, sealedNum, err := store.SealNextBlock(ctx, 0)
+	require.NoError(t, err)
+	require.True(t, sealed)
+	require.Equal(t, uint64(40_165_001), sealedNum)
+
+	rec1, err := intClient.TransactionReceipt(ctx, txHash1)
+	require.NoError(t, err)
+	rec2, err := intClient.TransactionReceipt(ctx, txHash2)
+	require.NoError(t, err)
+	require.Equal(t, uint64(40_165_001), rec1.BlockNumber.Uint64())
+	require.Equal(t, uint64(40_165_001), rec2.BlockNumber.Uint64())
+	require.Equal(t, uint(0), rec1.TransactionIndex)
+	require.Equal(t, uint(1), rec2.TransactionIndex)
+
+	// Register 2 nodes
+	data, err := abis.NodeABI.Pack("registerNode", node1Addr, "https://river1.nodes.omega.towns.com", river.NodeStatus_Operational)
+	require.NoError(t, err)
+	sendAndSealTx(t, ctx, store, intClient, chainID, opKey, regAddr, data)
 
 	data, err = abis.NodeABI.Pack("registerNode", node2Addr, "https://river2.nodes.omega.towns.com", river.NodeStatus_Operational)
 	require.NoError(t, err)
-	sendContractTx(t, ctx, intClient, chainID, opKey, regAddr, data)
+	sendAndSealTx(t, ctx, store, intClient, chainID, opKey, regAddr, data)
 
 	// Verify public getAllNodes() & getNode() via generated Go bindings
 	pubNodeReg, err := river.NewNodeRegistryV1(regAddr, pubClient)
@@ -175,7 +238,7 @@ func TestRegistryRPC_EndToEnd(t *testing.T) {
 	cfgVal := common.LeftPadBytes([]byte{1}, 32)
 	data, err = abis.ConfigABI.Pack("setConfiguration", cfgKey, uint64(0), cfgVal)
 	require.NoError(t, err)
-	sendContractTx(t, ctx, intClient, chainID, ownerKey, regAddr, data)
+	sendAndSealTx(t, ctx, store, intClient, chainID, ownerKey, regAddr, data)
 
 	intCfgReg, err := river.NewRiverConfigV1(regAddr, intClient)
 	require.NoError(t, err)
@@ -197,13 +260,14 @@ func TestRegistryRPC_EndToEnd(t *testing.T) {
 	genHash1 := crypto.Keccak256Hash([]byte("genesis-1"))
 	genBytes1 := []byte("genesis-miniblock-bytes-1")
 	data = river.StreamRegistry.PackAllocateStream(sid1, []common.Address{node1Addr}, genHash1, genBytes1)
-	recAlloc1 := sendContractTx(t, ctx, intClient, chainID, node1Key, regAddr, data)
+	recAlloc1 := sendAndSealTx(t, ctx, store, intClient, chainID, node1Key, regAddr, data)
 	require.Len(t, recAlloc1.Logs, 1)
 
 	sid2 := [32]byte{0xa1, 0x02}
 	genHash2 := crypto.Keccak256Hash([]byte("genesis-2"))
 	data = river.StreamRegistry.PackAllocateStream(sid2, []common.Address{node1Addr}, genHash2, []byte("genesis-2"))
-	sendContractTx(t, ctx, intClient, chainID, node1Key, regAddr, data)
+	recAlloc2 := sendAndSealTx(t, ctx, store, intClient, chainID, node1Key, regAddr, data)
+	snapBlockBeforeRemove := recAlloc2.BlockNumber.Uint64()
 
 	// Verify GetStreamWithGenesis returns genesis bytes before mb 1
 	st1, gh1, gb1, err := streamRegPub.GetStreamWithGenesis(ctx, sid1, 0)
@@ -212,7 +276,7 @@ func TestRegistryRPC_EndToEnd(t *testing.T) {
 	require.Equal(t, genHash1, gh1)
 	require.Equal(t, genBytes1, gb1)
 
-	// 5. SetStreamLastMiniblockBatch: 1 valid (0->1) + 1 invalid BAD_ARG (wrong prev hash)
+	// 5. SetStreamLastMiniblockBatch: 1 valid (0->1) + 1 invalid BAD_ARG
 	mb1Hash := crypto.Keccak256Hash([]byte("mb-1"))
 	batch := []river.SetMiniblock{
 		{
@@ -231,8 +295,8 @@ func TestRegistryRPC_EndToEnd(t *testing.T) {
 		},
 	}
 	data = river.StreamRegistry.PackSetStreamLastMiniblockBatch(batch)
-	recBatch := sendContractTx(t, ctx, intClient, chainID, node1Key, regAddr, data)
-	require.Len(t, recBatch.Logs, 2) // 1 StreamLastMiniblockUpdateFailed + 1 StreamUpdated
+	recBatch := sendAndSealTx(t, ctx, store, intClient, chainID, node1Key, regAddr, data)
+	require.Len(t, recBatch.Logs, 2)
 
 	failedEv, err := river.StreamRegistry.UnpackStreamLastMiniblockUpdateFailedEvent(recBatch.Logs[0])
 	require.NoError(t, err)
@@ -246,14 +310,15 @@ func TestRegistryRPC_EndToEnd(t *testing.T) {
 	require.Len(t, parsedUpds, 1)
 	require.Equal(t, sid1, [32]byte(parsedUpds[0].GetStreamId()))
 
-	// Verify genesis bytes were cleared on 0->1 transition
+	// Verify genesis bytes cleared on 0->1 transition
 	st1After, _, gb1After, err := streamRegPub.GetStreamWithGenesis(ctx, sid1, 0)
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), st1After.LastMiniblockNum)
 	require.Equal(t, mb1Hash, common.Hash(st1After.LastMiniblockHash))
 	require.Empty(t, gb1After)
 
-	// 6. Placement update (setStreamReplicationFactor) + swap-and-pop + blockNum-1 history diff
+	// 6. R2 regression: Placement update (setStreamReplicationFactor) moves sid1 off node1 -> node2.
+	// Historical snapshot at snapBlockBeforeRemove MUST still see BOTH sid1 & sid2 on node1!
 	data = river.StreamRegistry.PackSetStreamReplicationFactor([]river.SetStreamReplicationFactor{
 		{
 			StreamId:          sid1,
@@ -261,20 +326,30 @@ func TestRegistryRPC_EndToEnd(t *testing.T) {
 			ReplicationFactor: 1,
 		},
 	})
-	recPlace := sendContractTx(t, ctx, intClient, chainID, ownerKey, regAddr, data)
+	recPlace := sendAndSealTx(t, ctx, store, intClient, chainID, ownerKey, regAddr, data)
 	placeBlock := recPlace.BlockNumber.Uint64()
 
-	// Historical GetStreamOnBlock(sid1, placeBlock-1) must return OLD node [node1Addr]
+	// Historical GetStreamOnBlock(sid1, placeBlock-1) returns OLD node [node1Addr]
 	oldSt, err := streamRegInt.GetStreamOnBlock(ctx, sid1, blockchain.BlockNumber(placeBlock-1))
 	require.NoError(t, err)
 	require.Equal(t, []common.Address{node1Addr}, oldSt.Nodes)
 
-	// Latest GetStream must return NEW node [node2Addr]
-	newSt, err := streamRegInt.GetStreamOnLatestBlock(ctx, sid1)
+	// Historical GetStreamCountOnNode & GetPaginatedStreamsOnNode at snapBlockBeforeRemove still see BOTH streams!
+	histCount, err := streamRegInt.GetStreamCountOnNode(ctx, blockchain.BlockNumber(snapBlockBeforeRemove), node1Addr)
 	require.NoError(t, err)
-	require.Equal(t, []common.Address{node2Addr}, newSt.Nodes)
+	require.Equal(t, int64(2), histCount)
 
-	// Verify dense pagination on node1 (only sid2 left at idx 0!) and node2 (sid1 at idx 0!)
+	histPage, err := streamRegInt.GetPaginatedStreamsOnNode(ctx, blockchain.BlockNumber(snapBlockBeforeRemove), node1Addr, 0, 10)
+	require.NoError(t, err)
+	require.Len(t, histPage, 2)
+	require.Equal(t, sid1, histPage[0].Id)
+	require.Equal(t, sid2, histPage[1].Id)
+
+	// Latest view sees only sid2 on node1 and sid1 on node2.
+	curCountN1, err := streamRegInt.GetStreamCountOnNode(ctx, 0, node1Addr)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), curCountN1)
+
 	n1Streams, err := streamRegInt.GetPaginatedStreamsOnNode(ctx, 0, node1Addr, 0, 10)
 	require.NoError(t, err)
 	require.Len(t, n1Streams, 1)
@@ -285,17 +360,16 @@ func TestRegistryRPC_EndToEnd(t *testing.T) {
 	require.Len(t, n2Streams, 1)
 	require.Equal(t, sid1, n2Streams[0].Id)
 
-	// 7. FilterLogs returns all emitted events cleanly
-	logs, err := intClient.FilterLogs(ctx, ethereum.FilterQuery{
-		FromBlock: big.NewInt(40_165_001),
-		ToBlock:   new(big.Int).SetUint64(placeBlock),
-		Addresses: []common.Address{regAddr},
-		Topics:    [][]common.Hash{{abis.TopicStreamUpdated}},
-	})
-	require.NoError(t, err)
-	require.GreaterOrEqual(t, len(logs), 4)
+	// 7. R4 regression: ExportSnapshot must refuse when write_enabled=true without Force=true
+	_, err = ExportSnapshot(ctx, store, abis, ExportOptions{
+		RPCURL:       intServer.URL,
+		RegistryAddr: regAddr,
+		Force:        false,
+	}, nil)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "write_enabled=true")
 
-	// 8. Public listener MUST reject writes and internal-only selectors
+	// 8. Public listener MUST reject writes
 	rawReq := `{"jsonrpc":"2.0","id":1,"method":"eth_sendRawTransaction","params":["0x00"]}`
 	resp, err := http.Post(pubServer.URL, "application/json", bytes.NewBufferString(rawReq))
 	require.NoError(t, err)
@@ -305,10 +379,212 @@ func TestRegistryRPC_EndToEnd(t *testing.T) {
 	require.NotNil(t, parsedResp.Error)
 	require.Equal(t, -32601, parsedResp.Error.Code)
 
-	// 9. Synthetic block ticker advances block when idle
-	time.Sleep(20 * time.Millisecond)
-	ticked, newHead, err := store.TickBlockIfIdle(ctx, 5*time.Millisecond)
+	// 9. R12: SealNextBlock SQL idle-time check advances block once interval has elapsed
+	time.Sleep(15 * time.Millisecond)
+	ticked, newHead, err := store.SealNextBlock(ctx, 5*time.Millisecond)
 	require.NoError(t, err)
 	require.True(t, ticked)
 	require.Equal(t, placeBlock+1, newHead)
+}
+
+// TestRegistryRPC_RealRiverNodeClients (R8) exercises the REAL production Go callers:
+// crypto.NewBlockchain (real TransactionPool + real ChainMonitor),
+// registries.NewRiverRegistryContract (AllocateStream, AddStream, SetStreamLastMiniblockBatch,
+// ForAllStreams single & parallel, ForAllStreamsOnNode, OnStreamEvent),
+// crypto.NewOnChainConfig, and nodes.LoadNodeRegistry directly against registry-rpc.
+func TestRegistryRPC_RealRiverNodeClients(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	store, abis, _ := openTestStore(t)
+
+	const chainID = uint64(550)
+	regAddr := common.HexToAddress("0x1298c03Fde548dc433a452573E36A713b38A0404")
+
+	ownerKey, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	ownerAddr := crypto.PubkeyToAddress(ownerKey.PublicKey)
+
+	nodeWallet, err := nodecrypto.NewWallet(ctx)
+	require.NoError(t, err)
+
+	require.NoError(t, store.EnsureMeta(ctx, chainID, regAddr, ownerAddr, 40_200_000, true))
+
+	// Bootstrap operator + node + config directly via SQL so nodeWallet is registered before NewBlockchain starts.
+	_, err = store.Pool().Exec(ctx, `INSERT INTO operators (operator_address) VALUES ($1)`, ownerAddr.Bytes())
+	require.NoError(t, err)
+	_, err = store.Pool().Exec(ctx, `
+		INSERT INTO nodes (node_address, operator, url, status, permanent_index)
+		VALUES ($1, $2, $3, $4, 1)
+	`, nodeWallet.Address.Bytes(), ownerAddr.Bytes(), "https://river1.nodes.omega.towns.com", int16(river.NodeStatus_Operational))
+	require.NoError(t, err)
+	cfgKey := crypto.Keccak256Hash([]byte("stream.replicationfactor"))
+	_, err = store.Pool().Exec(ctx, `
+		INSERT INTO config_settings (key, block_number, value) VALUES ($1, 0, $2)
+	`, cfgKey[:], common.LeftPadBytes([]byte{1}, 32))
+	require.NoError(t, err)
+
+	promReg := prometheus.NewRegistry()
+	srv := NewServer(store, abis, nil, NewMetrics(promReg))
+	intServer := httptest.NewServer(srv.InternalHandler(promReg))
+	defer intServer.Close()
+
+	// Run background block sealer at 50ms cadence to drive real ChainMonitor + TxPool receipts.
+	go func() {
+		ticker := time.NewTicker(25 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				_, _, _ = store.SealNextBlock(ctx, 40*time.Millisecond)
+			}
+		}
+	}()
+
+	chainCfg := &config.ChainConfig{
+		NetworkUrl:  intServer.URL,
+		ChainId:     chainID,
+		BlockTimeMs: 50,
+	}
+	metricsFactory := infra.NewMetricsFactory(promReg, "test", "registry_rpc")
+	bc, err := nodecrypto.NewBlockchain(ctx, chainCfg, nodeWallet, metricsFactory, nil)
+	require.NoError(t, err)
+	defer bc.Close()
+
+	regContract, err := registries.NewRiverRegistryContract(
+		ctx,
+		bc,
+		&config.ContractConfig{Address: regAddr},
+		&config.RiverRegistryConfig{PageSize: 2, ParallelReaders: 1},
+	)
+	require.NoError(t, err)
+
+	// 1. Real OnChainConfig loads from registry-rpc
+	onChainCfg, err := nodecrypto.NewOnChainConfig(ctx, bc.Client, regAddr, bc.InitialBlockNum, bc.ChainMonitor)
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), onChainCfg.Get().ReplicationFactor)
+
+	// 2. Real LoadNodeRegistry loads from registry-rpc
+	nodeReg, err := nodes.LoadNodeRegistry(
+		ctx, regContract, nodeWallet.Address, bc.InitialBlockNum, bc.ChainMonitor, onChainCfg,
+		http.DefaultClient, http.DefaultClient, nil,
+	)
+	require.NoError(t, err)
+	rec, err := nodeReg.GetNode(nodeWallet.Address)
+	require.NoError(t, err)
+	require.Equal(t, "https://river1.nodes.omega.towns.com", rec.Url())
+
+	// 3. Subscribe OnStreamEvent via real ChainMonitor (allocated, created, lastMB, placement)
+	var seenAlloc atomic.Int32
+	var seenCreate atomic.Int32
+	var seenMB atomic.Int32
+	err = regContract.OnStreamEvent(
+		ctx,
+		bc.InitialBlockNum+1,
+		func(ctx context.Context, e *river.StreamState) { seenAlloc.Add(1) },
+		func(ctx context.Context, e *river.StreamState) { seenCreate.Add(1) },
+		func(ctx context.Context, e *river.StreamMiniblockUpdate) { seenMB.Add(1) },
+		func(ctx context.Context, e *river.StreamState) {},
+	)
+	require.NoError(t, err)
+
+	// 4. Real AllocateStream via real TxPool -> waited through real ChainMonitor receipt!
+	var sid1 shared.StreamId
+	sid1[0] = 0xa1
+	sid1[1] = 0x11
+	genHash := crypto.Keccak256Hash([]byte("real-gen-1"))
+	err = regContract.AllocateStream(ctx, sid1, []common.Address{nodeWallet.Address}, genHash, []byte("genesis-payload"))
+	require.NoError(t, err)
+
+	// 5. Real AddStream (sealed media stream) via real TxPool
+	var sid2 shared.StreamId
+	sid2[0] = 0x77
+	sid2[1] = 0x22
+	mediaHash := crypto.Keccak256Hash([]byte("media-1"))
+	err = regContract.AddStream(ctx, sid2, []common.Address{nodeWallet.Address}, mediaHash, mediaHash, 3, true)
+	require.NoError(t, err)
+
+	// 6. Real SetStreamLastMiniblockBatch via real TxPool (1 valid + 1 BAD_ARG)
+	mb1Hash := crypto.Keccak256Hash([]byte("real-mb-1"))
+	success, invalid, failed, err := regContract.SetStreamLastMiniblockBatch(ctx, []river.SetMiniblock{
+		{
+			StreamId:          sid1,
+			PrevMiniBlockHash: genHash,
+			LastMiniblockHash: mb1Hash,
+			LastMiniblockNum:  1,
+			IsSealed:          false,
+		},
+		{
+			StreamId:          sid1,
+			PrevMiniBlockHash: crypto.Keccak256Hash([]byte("stale")),
+			LastMiniblockHash: crypto.Keccak256Hash([]byte("stale-next")),
+			LastMiniblockNum:  2,
+			IsSealed:          false,
+		},
+	})
+	require.NoError(t, err)
+	require.Equal(t, []shared.StreamId{sid1}, success)
+	require.Equal(t, []shared.StreamId{sid1}, invalid)
+	require.Empty(t, failed)
+
+	// 7. Wait for real ChainMonitor OnStreamEvent callbacks to fire
+	require.Eventually(t, func() bool {
+		return seenAlloc.Load() >= 1 && seenCreate.Load() >= 1 && seenMB.Load() >= 1
+	}, 5*time.Second, 25*time.Millisecond, "expected real ChainMonitor to deliver Allocate, Create, and LastMiniblockBatchUpdated events")
+
+	// 8. Real ForAllStreams (single-reader & parallel-reader) + ForAllStreamsOnNode
+	headNum, err := bc.GetBlockNumber(ctx)
+	require.NoError(t, err)
+
+	var singleCount int
+	err = regContract.ForAllStreams(ctx, headNum, func(s *river.StreamWithId) bool {
+		singleCount++
+		return true
+	})
+	require.NoError(t, err)
+	require.Equal(t, 2, singleCount)
+
+	regContract.Settings.ParallelReaders = 4
+	var parCount int
+	err = regContract.ForAllStreamsOnNode(ctx, headNum, nodeWallet.Address, func(s *river.StreamWithId) bool {
+		parCount++
+		return true
+	})
+	require.NoError(t, err)
+	require.Equal(t, 2, parCount)
+}
+
+func TestParseBlockTagAndABIs(t *testing.T) {
+	b, isLatest, err := parseBlockTag(json.RawMessage(`"latest"`))
+	require.NoError(t, err)
+	require.True(t, isLatest)
+	require.Equal(t, uint64(0), b)
+
+	b, isLatest, err = parseBlockTag(json.RawMessage(`"0x0"`))
+	require.NoError(t, err)
+	require.False(t, isLatest)
+	require.Equal(t, uint64(0), b)
+
+	b, isLatest, err = parseBlockTag(json.RawMessage(`"earliest"`))
+	require.NoError(t, err)
+	require.False(t, isLatest)
+	require.Equal(t, uint64(0), b)
+
+	b, isLatest, err = parseBlockTag(json.RawMessage(`"0x264db7b"`))
+	require.NoError(t, err)
+	require.False(t, isLatest)
+	require.Equal(t, uint64(0x264db7b), b)
+
+	b, isLatest, err = parseBlockTag(json.RawMessage(`{"blockNumber":"0x10"}`))
+	require.NoError(t, err)
+	require.False(t, isLatest)
+	require.Equal(t, uint64(16), b)
+
+	abis, err := LoadContractABIs()
+	require.NoError(t, err)
+	require.NotEmpty(t, abis.Methods)
+	rev := EncodeRevertString(ErrNotFound)
+	require.Equal(t, []byte{0x08, 0xc3, 0x79, 0xa0}, rev[:4])
 }

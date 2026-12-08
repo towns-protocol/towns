@@ -88,20 +88,24 @@ func main() {
 			metrics := registry_rpc.NewMetrics(promReg)
 			srv := registry_rpc.NewServer(store, abis, log, metrics)
 
-			// Background synthetic block ticker (advisory-locked across replicas)
+			// Background synthetic block sealer (advisory-locked across replicas; ticks every blockInterval)
 			if blockInterval > 0 {
 				go func() {
-					ticker := time.NewTicker(blockInterval)
+					pollEvery := min(blockInterval/2, 500*time.Millisecond)
+					if pollEvery < 10*time.Millisecond {
+						pollEvery = 10 * time.Millisecond
+					}
+					ticker := time.NewTicker(pollEvery)
 					defer ticker.Stop()
 					for {
 						select {
 						case <-ctx.Done():
 							return
 						case <-ticker.C:
-							ticked, num, err := store.TickBlockIfIdle(ctx, blockInterval)
+							sealed, num, err := store.SealNextBlock(ctx, blockInterval)
 							if err != nil && ctx.Err() == nil {
-								log.Warnw("Block tick error", "error", err)
-							} else if ticked {
+								log.Warnw("Block seal error", "error", err)
+							} else if sealed {
 								metrics.HeadBlockGauge.Set(float64(num))
 							}
 						}
@@ -131,11 +135,15 @@ func main() {
 				Addr:              internalAddr,
 				Handler:           srv.InternalHandler(promReg),
 				ReadHeaderTimeout: 10 * time.Second,
+				WriteTimeout:      30 * time.Second,
+				IdleTimeout:       120 * time.Second,
 			}
 			pubHTTP := &http.Server{
 				Addr:              publicAddr,
 				Handler:           srv.PublicHandler(),
 				ReadHeaderTimeout: 10 * time.Second,
+				WriteTimeout:      30 * time.Second,
+				IdleTimeout:       120 * time.Second,
 			}
 
 			errCh := make(chan error, 2)
@@ -180,6 +188,8 @@ func main() {
 		workers        int
 		maxStreams     int64
 		configManagers string
+		exportPinned   bool
+		exportForce    bool
 	)
 	exportCmd := &cobra.Command{
 		Use:   "export",
@@ -209,11 +219,13 @@ func main() {
 				Workers:        workers,
 				MaxStreams:     maxStreams,
 				ConfigManagers: cms,
+				Pinned:         exportPinned,
+				Force:          exportForce,
 			}, log)
 			if err != nil {
 				return err
 			}
-			log.Infow("Export complete", "pinnedBlock", blk)
+			log.Infow("Export complete", "startBlock", blk)
 			return nil
 		},
 	}
@@ -222,6 +234,8 @@ func main() {
 	exportCmd.Flags().IntVar(&workers, "workers", 16, "Concurrent page readers")
 	exportCmd.Flags().Int64Var(&maxStreams, "max-streams", 0, "Optional limit on streams exported (0 = all)")
 	exportCmd.Flags().StringVar(&configManagers, "config-managers", "", "Comma-separated extra addresses to check with isConfigurationManager")
+	exportCmd.Flags().BoolVar(&exportPinned, "pinned", false, "Pin reads to start block (requires archive node); default false reads latest capped at totalStreams")
+	exportCmd.Flags().BoolVar(&exportForce, "force", false, "Allow truncating an authoritative DB where write_enabled=true")
 
 	// --- follow ---
 	var followOnce bool
