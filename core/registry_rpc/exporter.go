@@ -1,7 +1,11 @@
 package registry_rpc
 
 import (
+	"bytes"
 	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
 	"math/rand/v2"
@@ -26,14 +30,15 @@ import (
 )
 
 type ExportOptions struct {
-	RPCURL         string
-	RegistryAddr   common.Address
-	PageSize       int64
-	Workers        int
-	MaxStreams     int64 // 0 = all streams (useful for smoke/dry-run tests)
-	ConfigManagers []common.Address
-	Pinned         bool // true = pin reads to start block (requires archive node); false = read latest capped at totalStreams + follow from startBlock+1
-	Force          bool // required to overwrite a DB where write_enabled=true
+	RPCURL                string
+	RegistryAddr          common.Address
+	PageSize              int64
+	Workers               int
+	MaxStreams            int64 // 0 = all streams (useful for smoke/dry-run tests)
+	ConfigManagers        []common.Address
+	Pinned                bool // true = pin reads to start block (requires archive node); false = read latest capped at totalStreams + follow from startBlock+1
+	Force                 bool // required to overwrite a DB where write_enabled=true
+	FetchAllGenesisHashes bool // true = also fetch genesis_miniblock_hash for mb>0 streams (slower); false = only fetch mb==0 genesis miniblocks (mb>0 stores 0x0)
 }
 
 // ExportSnapshot exports RiverRegistry state from an existing River Chain RPC into Postgres,
@@ -323,15 +328,16 @@ func ExportSnapshot(ctx context.Context, store *Store, abis *ContractABIs, opts 
 
 	startTime := time.Now()
 	var copied atomic.Int64
-	var genesisZeroIDs [][32]byte
+	var genesisFetchIDs [][32]byte
+	var zeroHash [32]byte
 	lastLog := time.Now()
 
 	for pr := range results {
 		rows := make([][]any, 0, len(pr.streams))
 		for i, st := range pr.streams {
 			idx := pr.start + int64(i)
-			if st.Stream.LastMiniblockNum == 0 && st.Id != ([32]byte{}) {
-				genesisZeroIDs = append(genesisZeroIDs, st.Id)
+			if st.Id != ([32]byte{}) && (st.Stream.LastMiniblockNum == 0 || opts.FetchAllGenesisHashes) {
+				genesisFetchIDs = append(genesisFetchIDs, st.Id)
 			}
 			rows = append(rows, []any{
 				idx,
@@ -341,7 +347,7 @@ func ExportSnapshot(ctx context.Context, store *Store, abis *ContractABIs, opts 
 				int64(st.Stream.Reserved0),
 				int64(st.Stream.Flags),
 				encodeAddresses(st.Stream.Nodes),
-				st.Stream.LastMiniblockHash[:], // overwritten for mb==0 streams below
+				zeroHash[:], // populated for mb==0 (or all streams if FetchAllGenesisHashes) below
 				[]byte(nil),
 				int64(headNum),
 				int64(headNum),
@@ -382,9 +388,9 @@ func ExportSnapshot(ctx context.Context, store *Store, abis *ContractABIs, opts 
 	default:
 	}
 
-	// 5. Fetch genesis miniblock bytes for any stream still at mb == 0 using JSON-RPC batching (100/batch).
-	if len(genesisZeroIDs) > 0 {
-		log.Infow("Fetching genesis miniblocks for mb==0 streams (batched)", "count", len(genesisZeroIDs))
+	// 5. Fetch genesis miniblock hash & bytes for mb == 0 streams (or all streams when FetchAllGenesisHashes=true) using JSON-RPC batching (100/batch).
+	if len(genesisFetchIDs) > 0 {
+		log.Infow("Fetching genesis miniblocks (batched)", "count", len(genesisFetchIDs), "fetchAllGenesisHashes", opts.FetchAllGenesisHashes)
 		const genBatchSize = 100
 		regHex := opts.RegistryAddr.Hex()
 
@@ -469,7 +475,7 @@ func ExportSnapshot(ctx context.Context, store *Store, abis *ContractABIs, opts 
 					if done%10000 < int64(len(job.ids)) {
 						log.Infow("Genesis fetch progress",
 							"done", done,
-							"total", len(genesisZeroIDs),
+							"total", len(genesisFetchIDs),
 							"perSec", int(float64(done)/max(time.Since(gStart).Seconds(), 0.001)),
 						)
 					}
@@ -477,9 +483,9 @@ func ExportSnapshot(ctx context.Context, store *Store, abis *ContractABIs, opts 
 			}()
 		}
 
-		for i := 0; i < len(genesisZeroIDs); i += genBatchSize {
-			end := min(i+genBatchSize, len(genesisZeroIDs))
-			gJobs <- genBatchJob{ids: genesisZeroIDs[i:end]}
+		for i := 0; i < len(genesisFetchIDs); i += genBatchSize {
+			end := min(i+genBatchSize, len(genesisFetchIDs))
+			gJobs <- genBatchJob{ids: genesisFetchIDs[i:end]}
 		}
 		close(gJobs)
 		gwg.Wait()
@@ -508,7 +514,7 @@ func ExportSnapshot(ctx context.Context, store *Store, abis *ContractABIs, opts 
 	log.Infow("Snapshot export completed",
 		"block", headNum,
 		"streamsCopied", copied.Load(),
-		"genesisMb0Fetched", len(genesisZeroIDs),
+		"genesisFetched", len(genesisFetchIDs),
 		"elapsed", time.Since(startTime).Round(time.Millisecond),
 	)
 	return headNum, nil
@@ -702,28 +708,27 @@ func applyUpstreamLogTx(
 					continue
 				}
 
+				// Fetch true genesis_miniblock_hash (and genesis bytes when mb==0) from upstream.
+				// Try historical block first; fall back to latest if upstream is a non-archive node (R17).
 				var genHash [32]byte
 				var genMB []byte
-				if st.LastMiniblockNum == 0 {
-					// Try historical block first; fall back to latest if upstream is a non-archive node (R17).
-					_, gh, gmb, gerr := streamReg.GetStreamWithGenesis(ctx, sid, blockchain.BlockNumber(l.BlockNumber))
-					if gerr != nil {
-						latestSt, lgh, lgmb, lerr := streamReg.GetStreamWithGenesis(ctx, sid, 0)
-						if lerr != nil {
-							return fmt.Errorf("getStreamWithGenesis %x (block=%d err=%v, latest err=%w)", sid, l.BlockNumber, gerr, lerr)
-						}
-						genHash = lgh
-						if latestSt.LastMiniblockNum == 0 {
-							genMB = lgmb
-						}
-						// If latest already advanced past mb 0, leaving genMB=nil is safe because
-						// the subsequent LastMiniblockBatchUpdated log clears genesis bytes anyway.
-					} else {
-						genHash = gh
+				_, gh, gmb, gerr := streamReg.GetStreamWithGenesis(ctx, sid, blockchain.BlockNumber(l.BlockNumber))
+				if gerr != nil {
+					latestSt, lgh, lgmb, lerr := streamReg.GetStreamWithGenesis(ctx, sid, 0)
+					if lerr != nil {
+						return fmt.Errorf("getStreamWithGenesis %x (block=%d err=%v, latest err=%w)", sid, l.BlockNumber, gerr, lerr)
+					}
+					genHash = lgh
+					if st.LastMiniblockNum == 0 && latestSt.LastMiniblockNum == 0 {
+						genMB = lgmb
+					}
+					// If latest already advanced past mb 0, leaving genMB=nil is safe because
+					// the subsequent LastMiniblockBatchUpdated log clears genesis bytes anyway.
+				} else {
+					genHash = gh
+					if st.LastMiniblockNum == 0 {
 						genMB = gmb
 					}
-				} else {
-					genHash = st.LastMiniblockHash
 				}
 
 				var nextIdx int64
@@ -905,20 +910,27 @@ func callOwner(ctx context.Context, client *ethclient.Client, abis *ContractABIs
 	return vals[0].(common.Address), nil
 }
 
-// VerifyParity compares live chain 550 state against the Postgres store across all nodes,
-// operators, config settings, per-node stream counts, and a random sample of streams.
+type VerifyOptions struct {
+	RPCURL       string
+	RegistryAddr common.Address
+	SampleSize   int
+	Pinned       bool // true = query upstream at LastSyncedBlock (requires archive node); false = query upstream at latest
+}
+
+// VerifyParity compares live chain 550 state against the Postgres store across all node fields,
+// config values, per-node stream counts, random stream samples (including exact node lists and
+// genesis data), and raw eth_call ABI byte-level diffs for public allowlisted selectors.
 func VerifyParity(
 	ctx context.Context,
 	store *Store,
-	rpcURL string,
-	registryAddr common.Address,
-	sampleSize int,
+	abis *ContractABIs,
+	opts VerifyOptions,
 	log *zap.SugaredLogger,
 ) error {
 	if log == nil {
 		log = zap.NewNop().Sugar()
 	}
-	client, err := ethclient.DialContext(ctx, rpcURL)
+	client, err := ethclient.DialContext(ctx, opts.RPCURL)
 	if err != nil {
 		return err
 	}
@@ -929,19 +941,29 @@ func VerifyParity(
 		return err
 	}
 	checkBlock := meta.LastSyncedBlock
-	bn := blockchain.BlockNumber(checkBlock)
-	callOpts := &bind.CallOpts{Context: ctx, BlockNumber: new(big.Int).SetUint64(checkBlock)}
+	var bn blockchain.BlockNumber
+	var callOpts *bind.CallOpts
+	var rawBlockNum *big.Int
+	if opts.Pinned {
+		bn = blockchain.BlockNumber(checkBlock)
+		rawBlockNum = new(big.Int).SetUint64(checkBlock)
+		callOpts = &bind.CallOpts{Context: ctx, BlockNumber: rawBlockNum}
+	} else {
+		bn = 0 // latest
+		callOpts = &bind.CallOpts{Context: ctx}
+	}
 
-	streamReg := river.StreamRegistry.NewInstance(client, registryAddr)
-	nodeReg, err := river.NewNodeRegistryV1(registryAddr, client)
+	streamReg := river.StreamRegistry.NewInstance(client, opts.RegistryAddr)
+	nodeReg, err := river.NewNodeRegistryV1(opts.RegistryAddr, client)
 	if err != nil {
 		return err
 	}
-	cfgReg, err := river.NewRiverConfigV1(registryAddr, client)
+	cfgReg, err := river.NewRiverConfigV1(opts.RegistryAddr, client)
 	if err != nil {
 		return err
 	}
 
+	// 1. Nodes: compare every field of every node.
 	chainNodes, err := nodeReg.GetAllNodes(callOpts)
 	if err != nil {
 		return err
@@ -953,7 +975,21 @@ func VerifyParity(
 	if len(chainNodes) != len(dbNodes) {
 		return fmt.Errorf("node count mismatch: chain=%d db=%d", len(chainNodes), len(dbNodes))
 	}
+	dbNodeByAddr := make(map[common.Address]river.Node, len(dbNodes))
+	for _, dn := range dbNodes {
+		dbNodeByAddr[dn.NodeAddress] = dn
+	}
+	for _, cn := range chainNodes {
+		dn, ok := dbNodeByAddr[cn.NodeAddress]
+		if !ok {
+			return fmt.Errorf("node %s present on chain but missing in DB", cn.NodeAddress.Hex())
+		}
+		if cn.Url != dn.Url || cn.Status != dn.Status || cn.Operator != dn.Operator || cn.CometBftPubKey != dn.CometBftPubKey {
+			return fmt.Errorf("node %s field mismatch: chain=%+v db=%+v", cn.NodeAddress.Hex(), cn, dn)
+		}
+	}
 
+	// 2. Configuration: compare every (key, blockNumber, value) entry.
 	chainCfg, err := cfgReg.GetAllConfiguration(callOpts)
 	if err != nil {
 		return err
@@ -965,7 +1001,25 @@ func VerifyParity(
 	if len(chainCfg) != len(dbCfg) {
 		return fmt.Errorf("config count mismatch: chain=%d db=%d", len(chainCfg), len(dbCfg))
 	}
+	type cfgKey struct {
+		key   [32]byte
+		block uint64
+	}
+	dbCfgMap := make(map[cfgKey][]byte, len(dbCfg))
+	for _, dc := range dbCfg {
+		dbCfgMap[cfgKey{key: dc.Key, block: dc.BlockNumber}] = dc.Value
+	}
+	for _, cc := range chainCfg {
+		dv, ok := dbCfgMap[cfgKey{key: cc.Key, block: cc.BlockNumber}]
+		if !ok {
+			return fmt.Errorf("config key=%x block=%d present on chain but missing in DB", cc.Key, cc.BlockNumber)
+		}
+		if !bytes.Equal(cc.Value, dv) {
+			return fmt.Errorf("config key=%x block=%d value mismatch: chain=%x db=%x", cc.Key, cc.BlockNumber, cc.Value, dv)
+		}
+	}
 
+	// 3. Stream counts and dense index invariant.
 	chainTotal, err := streamReg.GetStreamCount(ctx, bn)
 	if err != nil {
 		return err
@@ -975,10 +1029,9 @@ func VerifyParity(
 		return err
 	}
 	if uint64(chainTotal) != dbTotal {
-		return fmt.Errorf("stream count mismatch at block %d: chain=%d db=%d", checkBlock, chainTotal, dbTotal)
+		return fmt.Errorf("stream count mismatch (pinned=%v block=%d): chain=%d db=%d", opts.Pinned, checkBlock, chainTotal, dbTotal)
 	}
 
-	// Verify dense index invariant on streams: COUNT(*) == COALESCE(MAX(idx)+1, 0) (catches R1 gaps).
 	var actualRows int64
 	if err := store.pool.QueryRow(ctx, `SELECT COUNT(*) FROM streams`).Scan(&actualRows); err != nil {
 		return err
@@ -997,7 +1050,7 @@ func VerifyParity(
 			return err
 		}
 		if uint64(cc) != dc {
-			return fmt.Errorf("node %s stream count mismatch: chain=%d db=%d", n.NodeAddress.Hex(), cc, dc)
+			return fmt.Errorf("node %s stream count mismatch (note: on-chain set can drift if syncNodesOnStreams was needed): chain=%d db=%d", n.NodeAddress.Hex(), cc, dc)
 		}
 		var nodeRowCount, nodeMaxPlusOne int64
 		if err := store.pool.QueryRow(ctx, `
@@ -1010,15 +1063,25 @@ func VerifyParity(
 		}
 	}
 
-	if sampleSize > 0 && dbTotal > 0 {
-		for i := 0; i < sampleSize; i++ {
+	// 4. Random stream sample: exact fields, ordered node addresses, and genesis parity.
+	var firstSampledID [32]byte
+	var hasSampled bool
+	if opts.SampleSize > 0 && dbTotal > 0 {
+		for i := 0; i < opts.SampleSize; i++ {
 			idx := rand.Uint64N(dbTotal)
 			list, _, err := store.GetPaginatedStreams(ctx, idx, idx+1, 0, true)
 			if err != nil || len(list) != 1 {
 				return fmt.Errorf("sample idx=%d db read failed: %v", idx, err)
 			}
 			dbSt := list[0]
-			chainSt, err := streamReg.GetStreamOnBlock(ctx, dbSt.Id, bn)
+			if dbSt.Id == ([32]byte{}) {
+				continue
+			}
+			if !hasSampled {
+				firstSampledID = dbSt.Id
+				hasSampled = true
+			}
+			chainSt, chainGenHash, chainGenBytes, err := streamReg.GetStreamWithGenesis(ctx, dbSt.Id, bn)
 			if err != nil {
 				return fmt.Errorf("sample stream %x chain read failed: %w", dbSt.Id, err)
 			}
@@ -1026,18 +1089,128 @@ func VerifyParity(
 				chainSt.LastMiniblockHash != dbSt.Stream.LastMiniblockHash ||
 				chainSt.Flags != dbSt.Stream.Flags ||
 				chainSt.Reserved0 != dbSt.Stream.Reserved0 ||
-				len(chainSt.Nodes) != len(dbSt.Stream.Nodes) {
+				!slices.Equal(chainSt.Nodes, dbSt.Stream.Nodes) {
 				return fmt.Errorf("sample stream %x mismatch: chain=%+v db=%+v", dbSt.Id, chainSt, dbSt.Stream)
+			}
+			_, dbGenHash, dbGenBytes, err := store.GetStreamWithGenesis(ctx, dbSt.Id, 0, true)
+			if err != nil {
+				return fmt.Errorf("sample stream %x db genesis read failed: %w", dbSt.Id, err)
+			}
+			if dbSt.Stream.LastMiniblockNum == 0 {
+				if chainGenHash != dbGenHash || !bytes.Equal(chainGenBytes, dbGenBytes) {
+					return fmt.Errorf("sample mb==0 stream %x genesis mismatch: chainHash=%x dbHash=%x chainLen=%d dbLen=%d",
+						dbSt.Id, chainGenHash, dbGenHash, len(chainGenBytes), len(dbGenBytes))
+				}
+			} else if dbGenHash != ([32]byte{}) && chainGenHash != dbGenHash {
+				return fmt.Errorf("sample stream %x genesis hash mismatch: chainHash=%x dbHash=%x", dbSt.Id, chainGenHash, dbGenHash)
+			}
+		}
+	}
+
+	// 5. Raw eth_call ABI byte-diff against local public Server for allowlisted functions + NOT_FOUND revert.
+	if abis != nil {
+		localSrv := NewServer(store, abis, log, nil)
+		localSrv.SetCacheTTL(0)
+
+		compareEthCall := func(label string, calldata []byte, expectNotFound bool) error {
+			upstreamOut, upstreamErr := client.CallContract(ctx, ethereum.CallMsg{
+				To:   &opts.RegistryAddr,
+				Data: calldata,
+			}, rawBlockNum)
+
+			rawParams, _ := json.Marshal([]any{
+				map[string]any{"to": opts.RegistryAddr.Hex(), "data": hexutil.Encode(calldata)},
+				"latest",
+			})
+			localRes, localErr := localSrv.handleMethod(ctx, "eth_call", rawParams, true)
+
+			if expectNotFound {
+				if upstreamErr == nil {
+					return fmt.Errorf("raw eth_call %s: expected upstream NOT_FOUND revert, got success 0x%x", label, upstreamOut)
+				}
+				if localErr == nil {
+					return fmt.Errorf("raw eth_call %s: expected local NOT_FOUND revert, got success %v", label, localRes)
+				}
+				expectedRevert := EncodeRevertString(ErrNotFound)
+				expectedHex := "0x" + hex.EncodeToString(expectedRevert)
+				if localErr.Data != expectedHex {
+					return fmt.Errorf("raw eth_call %s: local revert data=%v want=%s", label, localErr.Data, expectedHex)
+				}
+				var dataErr rpc.DataError
+				if errors.As(upstreamErr, &dataErr) {
+					if ds, ok := dataErr.ErrorData().(string); ok && !strings.EqualFold(ds, expectedHex) {
+						return fmt.Errorf("raw eth_call %s: upstream revert data=%s local=%s", label, ds, expectedHex)
+					}
+				}
+				return nil
+			}
+
+			if upstreamErr != nil {
+				return fmt.Errorf("raw eth_call %s upstream error: %w", label, upstreamErr)
+			}
+			if localErr != nil {
+				return fmt.Errorf("raw eth_call %s local error: %+v", label, localErr)
+			}
+			localHex, ok := localRes.(string)
+			if !ok {
+				return fmt.Errorf("raw eth_call %s unexpected local result type %T", label, localRes)
+			}
+			localOut, err := hexutil.Decode(localHex)
+			if err != nil {
+				return fmt.Errorf("raw eth_call %s decode local hex: %w", label, err)
+			}
+			if !bytes.Equal(upstreamOut, localOut) {
+				return fmt.Errorf("raw eth_call %s ABI byte mismatch: upstreamLen=%d localLen=%d", label, len(upstreamOut), len(localOut))
+			}
+			return nil
+		}
+
+		if cd, err := abis.NodeABI.Pack("getAllNodes"); err == nil {
+			if err := compareEthCall("getAllNodes()", cd, false); err != nil {
+				return err
+			}
+		}
+		if len(chainNodes) > 0 {
+			if cd, err := abis.NodeABI.Pack("getNode", chainNodes[0].NodeAddress); err == nil {
+				if err := compareEthCall("getNode(first)", cd, false); err != nil {
+					return err
+				}
+			}
+			if cd, err := abis.StreamABI.Pack("getStreamCountOnNode", chainNodes[0].NodeAddress); err == nil {
+				if err := compareEthCall("getStreamCountOnNode(first)", cd, false); err != nil {
+					return err
+				}
+			}
+		}
+		if cd, err := abis.StreamABI.Pack("getStreamCount"); err == nil {
+			if err := compareEthCall("getStreamCount()", cd, false); err != nil {
+				return err
+			}
+		}
+		if hasSampled {
+			if cd, err := abis.StreamABI.Pack("getStream", firstSampledID); err == nil {
+				if err := compareEthCall("getStream(sampled)", cd, false); err != nil {
+					return err
+				}
+			}
+		}
+		var missingID [32]byte
+		missingID[0] = 0xff
+		missingID[31] = 0xfe
+		if cd, err := abis.StreamABI.Pack("getStream", missingID); err == nil {
+			if err := compareEthCall("getStream(NOT_FOUND)", cd, true); err != nil {
+				return err
 			}
 		}
 	}
 
 	log.Infow("Parity verification PASSED",
-		"block", checkBlock,
+		"pinned", opts.Pinned,
+		"syncedBlock", checkBlock,
 		"nodes", len(dbNodes),
 		"configEntries", len(dbCfg),
 		"totalStreams", dbTotal,
-		"sampledStreams", sampleSize,
+		"sampledStreams", opts.SampleSize,
 	)
 	return nil
 }

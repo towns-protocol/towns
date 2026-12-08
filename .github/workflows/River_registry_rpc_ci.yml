@@ -1,0 +1,103 @@
+name: 'River Registry RPC CI & Docker Build'
+
+on:
+    pull_request:
+        paths:
+            - '.github/workflows/River_registry_rpc_ci.yml'
+            - 'core/registry_rpc/**'
+            - 'core/cmd/registry_rpc/**'
+            - 'core/go.mod'
+            - 'core/go.sum'
+    push:
+        branches:
+            - main
+        paths:
+            - '.github/workflows/River_registry_rpc_ci.yml'
+            - '.github/workflows/_build-docker-arch.yml'
+            - 'core/registry_rpc/**'
+            - 'core/cmd/registry_rpc/**'
+            - 'core/go.mod'
+            - 'core/go.sum'
+    workflow_dispatch:
+
+jobs:
+    test:
+        name: Test & Build (Postgres 16)
+        runs-on: ubuntu-latest
+        timeout-minutes: 15
+        services:
+            postgres:
+                image: postgres:16
+                env:
+                    POSTGRES_USER: postgres
+                    POSTGRES_PASSWORD: postgres
+                    POSTGRES_DB: registry_test
+                ports:
+                    - 5432:5432
+                options: >-
+                    --health-cmd="pg_isready -U postgres"
+                    --health-interval=5s
+                    --health-timeout=5s
+                    --health-retries=10
+        steps:
+            - name: Checkout
+              uses: actions/checkout@v4
+
+            - name: Setup Go
+              uses: actions/setup-go@v5
+              with:
+                  go-version-file: 'go.work'
+                  cache-dependency-path: 'core/go.sum'
+
+            - name: Check gofmt
+              working-directory: ./core
+              run: |
+                  unformatted=$(gofmt -l ./registry_rpc ./cmd/registry_rpc)
+                  if [ -n "$unformatted" ]; then
+                    echo "Unformatted files:"
+                    echo "$unformatted"
+                    exit 1
+                  fi
+
+            - name: Go vet & build
+              working-directory: ./core
+              run: |
+                  go vet ./registry_rpc/... ./cmd/registry_rpc/...
+                  go build -o /tmp/registry-rpc ./cmd/registry_rpc
+
+            - name: Run Postgres 16 integration tests
+              working-directory: ./core
+              env:
+                  TEST_REGISTRY_DB_URL: postgres://postgres:postgres@127.0.0.1:5432/registry_test?sslmode=disable
+              run: |
+                  go test -v -race -count=1 ./registry_rpc/... ./cmd/registry_rpc/...
+
+            - name: Verify Docker build (no push)
+              uses: docker/setup-buildx-action@v3
+
+            - name: Build container image
+              uses: docker/build-push-action@v6
+              with:
+                  context: ./core
+                  file: ./core/registry_rpc/Dockerfile
+                  push: false
+                  tags: river-registry-rpc:ci-test
+                  cache-from: type=gha,scope=river-registry-rpc
+                  cache-to: type=gha,mode=max,scope=river-registry-rpc
+
+    publish:
+        name: Push Docker image to ECR Public
+        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+        needs: [test]
+        uses: ./.github/workflows/_build-docker-arch.yml
+        with:
+            architecture: amd64
+            platform: linux/amd64
+            runner: ubuntu-latest
+            ecr_registry_alias: h5v6m2x1
+            ecr_repository: river-registry-rpc
+            context: ./core
+            dockerfile: ./core/registry_rpc/Dockerfile
+            cache_scope_prefix: river-registry-rpc
+            extra_tags: ${{ github.sha }}
+        secrets: inherit

@@ -11,6 +11,7 @@ import (
 	"math/big"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ethereum/go-ethereum/accounts/abi"
@@ -62,11 +63,24 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 	}
 }
 
+const (
+	maxInternalBatchSize = 500
+	maxPublicBatchSize   = 20
+	defaultReadCacheTTL  = 2 * time.Second
+)
+
 type Server struct {
 	store   *Store
 	abis    *ContractABIs
 	log     *zap.SugaredLogger
 	metrics *Metrics
+
+	cacheMu           sync.RWMutex
+	cacheTTL          time.Duration
+	cachedMeta        *ChainMeta
+	cachedMetaExpiry  time.Time
+	cachedAllNodes    []byte
+	cachedAllNodesExp time.Time
 }
 
 func NewServer(store *Store, abis *ContractABIs, log *zap.SugaredLogger, metrics *Metrics) *Server {
@@ -74,11 +88,84 @@ func NewServer(store *Store, abis *ContractABIs, log *zap.SugaredLogger, metrics
 		log = zap.NewNop().Sugar()
 	}
 	return &Server{
-		store:   store,
-		abis:    abis,
-		log:     log,
-		metrics: metrics,
+		store:    store,
+		abis:     abis,
+		log:      log,
+		metrics:  metrics,
+		cacheTTL: defaultReadCacheTTL,
 	}
+}
+
+// SetCacheTTL overrides the short in-process TTL cache duration for meta and getAllNodes reads.
+// A zero or negative duration disables caching.
+func (s *Server) SetCacheTTL(d time.Duration) {
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+	s.cacheTTL = d
+	s.cachedMeta = nil
+	s.cachedAllNodes = nil
+}
+
+func (s *Server) invalidateCache() {
+	s.cacheMu.Lock()
+	s.cachedMeta = nil
+	s.cachedMetaExpiry = time.Time{}
+	s.cachedAllNodes = nil
+	s.cachedAllNodesExp = time.Time{}
+	s.cacheMu.Unlock()
+}
+
+func (s *Server) getMetaCached(ctx context.Context) (*ChainMeta, error) {
+	now := time.Now()
+	s.cacheMu.RLock()
+	if s.cacheTTL > 0 && s.cachedMeta != nil && now.Before(s.cachedMetaExpiry) {
+		m := *s.cachedMeta
+		s.cacheMu.RUnlock()
+		return &m, nil
+	}
+	ttl := s.cacheTTL
+	s.cacheMu.RUnlock()
+
+	meta, err := s.store.GetMeta(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if ttl > 0 {
+		s.cacheMu.Lock()
+		cp := *meta
+		s.cachedMeta = &cp
+		s.cachedMetaExpiry = time.Now().Add(s.cacheTTL)
+		s.cacheMu.Unlock()
+	}
+	return meta, nil
+}
+
+func (s *Server) getAllNodesPackedCached(ctx context.Context, binding *MethodBinding) ([]byte, error) {
+	now := time.Now()
+	s.cacheMu.RLock()
+	if s.cacheTTL > 0 && s.cachedAllNodes != nil && now.Before(s.cachedAllNodesExp) {
+		out := append([]byte(nil), s.cachedAllNodes...)
+		s.cacheMu.RUnlock()
+		return out, nil
+	}
+	ttl := s.cacheTTL
+	s.cacheMu.RUnlock()
+
+	nodes, err := s.store.GetAllNodes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	packed, err := binding.Method.Outputs.Pack(nodes)
+	if err != nil {
+		return nil, err
+	}
+	if ttl > 0 {
+		s.cacheMu.Lock()
+		s.cachedAllNodes = append([]byte(nil), packed...)
+		s.cachedAllNodesExp = time.Now().Add(s.cacheTTL)
+		s.cacheMu.Unlock()
+	}
+	return packed, nil
 }
 
 type rpcRequest struct {
@@ -141,12 +228,12 @@ func (s *Server) InternalHandler(promReg prometheus.Gatherer) http.Handler {
 	return mux
 }
 
-// PublicHandler serves strictly read-only JSON-RPC + /health + /livez for external clients
+// PublicHandler serves strictly read-only JSON-RPC + minimal /health + /livez for external clients
 // (mainnet.rpc.towns.com and mainnet.rpc.river.build).
 func (s *Server) PublicHandler() http.Handler {
 	mux := http.NewServeMux()
 	rpcH := s.makeRPCHandler(true, "public")
-	mux.HandleFunc("/health", s.handleHealth)
+	mux.HandleFunc("/health", s.handlePublicHealth)
 	mux.HandleFunc("/livez", s.handleLivez)
 	mux.Handle("/", rpcH)
 	mux.Handle("/http", rpcH)
@@ -157,6 +244,18 @@ func (s *Server) PublicHandler() http.Handler {
 func (s *Server) handleLivez(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write([]byte(`{"status":"alive"}`))
+}
+
+// handlePublicHealth checks DB reachability for readiness/LB health checks without leaking internal metadata.
+func (s *Server) handlePublicHealth(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	defer cancel()
+	if _, err := s.store.HeadBlock(ctx); err != nil {
+		http.Error(w, "unhealthy", http.StatusServiceUnavailable)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write([]byte(`{"status":"ok"}`))
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -216,8 +315,12 @@ func (s *Server) makeRPCHandler(readOnly bool, listener string) http.HandlerFunc
 				writeJSON(w, rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32700, Message: "parse error"}})
 				return
 			}
-			if len(reqs) == 0 || len(reqs) > 500 {
-				writeJSON(w, rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid batch size"}})
+			maxBatch := maxInternalBatchSize
+			if readOnly {
+				maxBatch = maxPublicBatchSize
+			}
+			if len(reqs) == 0 || len(reqs) > maxBatch {
+				writeJSON(w, rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: fmt.Sprintf("invalid batch size (max %d)", maxBatch)}})
 				return
 			}
 			resps := make([]rpcResponse, len(reqs))
@@ -268,7 +371,7 @@ func (s *Server) dispatchOne(ctx context.Context, req rpcRequest, readOnly bool,
 }
 
 func (s *Server) handleMethod(ctx context.Context, method string, rawParams json.RawMessage, readOnly bool) (any, *rpcError) {
-	meta, err := s.store.GetMeta(ctx)
+	meta, err := s.getMetaCached(ctx)
 	if err != nil {
 		return nil, &rpcError{Code: -32603, Message: "internal error: " + err.Error()}
 	}
@@ -444,6 +547,7 @@ func (s *Server) handleMethod(ctx context.Context, method string, rawParams json
 			}
 			return nil, &rpcError{Code: -32000, Message: err.Error()}
 		}
+		s.invalidateCache()
 		return txHash.Hex(), nil
 
 	default:
@@ -606,7 +710,7 @@ func (s *Server) handleEthCall(ctx context.Context, rawParams json.RawMessage, m
 		return nil, &rpcError{Code: -32602, Message: "abi decode error: " + err.Error()}
 	}
 
-	packed, callErr := s.execReadMethod(ctx, binding, vals, blockNum, isLatest, meta)
+	packed, callErr := s.execReadMethod(ctx, binding, vals, blockNum, isLatest, meta, readOnly)
 	if callErr != nil {
 		var rev *RevertError
 		if errors.As(callErr, &rev) {
@@ -624,6 +728,7 @@ func (s *Server) execReadMethod(
 	blockNum uint64,
 	isLatest bool,
 	meta *ChainMeta,
+	readOnly bool,
 ) ([]byte, error) {
 	switch binding.Method.Name {
 	// StreamRegistry
@@ -683,6 +788,9 @@ func (s *Server) execReadMethod(
 
 	// NodeRegistry
 	case "getAllNodes":
+		if readOnly {
+			return s.getAllNodesPackedCached(ctx, binding)
+		}
 		nodes, err := s.store.GetAllNodes(ctx)
 		if err != nil {
 			return nil, err
@@ -718,7 +826,11 @@ func (s *Server) execReadMethod(
 		return binding.Method.Outputs.Pack(addrs)
 
 	case "getLastNodeIndex":
-		return binding.Method.Outputs.Pack(meta.LastNodeIndex)
+		freshMeta, err := s.store.GetMeta(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return binding.Method.Outputs.Pack(freshMeta.LastNodeIndex)
 
 	// OperatorRegistry
 	case "isOperator":

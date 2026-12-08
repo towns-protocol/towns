@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"time"
 
@@ -320,181 +321,6 @@ func (s *Store) PruneOldHistory(ctx context.Context, retentionBlocks uint64) err
 		return err
 	}
 	return nil
-}
-
-// CompactTombstones removes stream_nodes tombstones older than retentionBlocks behind head
-// using an O(K + R) two-region compaction (R18, R22, R23, R27):
-//  1. Old region (created_block < cutoff): deletes tombstones and swap-and-pops only old live
-//     tail rows (created_block < cutoff, idx >= oldLive) into freed slots (< oldLive), packing
-//     all old live rows densely into [0, oldLive).
-//  2. Recent region (created_block >= cutoff): shifts only the R recent rows created within the
-//     horizon down to [oldLive, oldLive+R) preserving exact idx order.
-//
-// This guarantees every read at block B >= cutoff still sees a contiguous prefix [0, count(B))
-// on the O(log N) fast path, while writing only O(tombstones + recent_1h_rows) rows (the initial
-// oldLive count is an index-only scan over idx_stream_nodes_covering). Never runs while
-// write_enabled=false; handles 1 randomly chosen eligible node per call with per-statement 5s
-// statement_timeout and 2s lock_timeout (R28, R29, R30).
-func (s *Store) CompactTombstones(ctx context.Context, retentionBlocks uint64) (int, error) {
-	head, err := s.HeadBlock(ctx)
-	if err != nil || head.Number <= retentionBlocks {
-		return 0, err
-	}
-	cutoff := int64(head.Number - retentionBlocks)
-
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback(ctx)
-
-	var gotLock bool
-	if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock($1)`, blockTickerAdvisoryLockID+1).Scan(&gotLock); err != nil {
-		return 0, err
-	}
-	if !gotLock {
-		return 0, nil
-	}
-
-	if _, err := tx.Exec(ctx, `SET LOCAL lock_timeout = '2000'`); err != nil {
-		return 0, err
-	}
-	if _, err := tx.Exec(ctx, `SET LOCAL statement_timeout = '5000'`); err != nil {
-		return 0, err
-	}
-
-	// Lock chain_meta (canonical lock order) and skip during shadow mode (write_enabled=false) (R22).
-	var writeEnabled bool
-	if err := tx.QueryRow(ctx, `SELECT write_enabled FROM chain_meta WHERE id = 1 FOR UPDATE`).Scan(&writeEnabled); err != nil {
-		return 0, err
-	}
-	if !writeEnabled {
-		return 0, nil
-	}
-
-	// Pick at most 1 eligible node in random order so one bad node cannot starve others (R23, R29).
-	var nodeAddr []byte
-	err = tx.QueryRow(ctx, `
-		SELECT node_address
-		FROM stream_nodes
-		WHERE removed_block IS NOT NULL
-		GROUP BY node_address
-		HAVING MAX(removed_block) < $1
-		ORDER BY random()
-		LIMIT 1
-	`, cutoff).Scan(&nodeAddr)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return 0, nil
-	}
-	if err != nil {
-		return 0, err
-	}
-
-	var oldLive int64
-	if err := tx.QueryRow(ctx, `
-		SELECT COUNT(*) FROM stream_nodes
-		WHERE node_address = $1 AND removed_block IS NULL AND created_block < $2
-	`, nodeAddr, cutoff).Scan(&oldLive); err != nil {
-		return 0, err
-	}
-
-	// Collect old tombstone slots < oldLive (holes) and old live rows >= oldLive (oldTails).
-	// Since all created_block < cutoff rows occupy a contiguous prefix before created_block >= cutoff,
-	// len(holes) == len(oldTails) always holds.
-	holeRows, err := tx.Query(ctx, `
-		SELECT idx FROM stream_nodes
-		WHERE node_address = $1 AND removed_block IS NOT NULL AND idx < $2
-		ORDER BY idx ASC
-	`, nodeAddr, oldLive)
-	if err != nil {
-		return 0, err
-	}
-	var holes []int64
-	for holeRows.Next() {
-		var h int64
-		if err := holeRows.Scan(&h); err != nil {
-			holeRows.Close()
-			return 0, err
-		}
-		holes = append(holes, h)
-	}
-	holeRows.Close()
-	if err := holeRows.Err(); err != nil {
-		return 0, err
-	}
-
-	tailRows, err := tx.Query(ctx, `
-		SELECT idx FROM stream_nodes
-		WHERE node_address = $1 AND removed_block IS NULL AND created_block < $2 AND idx >= $3
-		ORDER BY idx DESC
-	`, nodeAddr, cutoff, oldLive)
-	if err != nil {
-		return 0, err
-	}
-	var oldTails []int64
-	for tailRows.Next() {
-		var ti int64
-		if err := tailRows.Scan(&ti); err != nil {
-			tailRows.Close()
-			return 0, err
-		}
-		oldTails = append(oldTails, ti)
-	}
-	tailRows.Close()
-	if err := tailRows.Err(); err != nil {
-		return 0, err
-	}
-
-	if len(holes) != len(oldTails) {
-		return 0, fmt.Errorf("stream_nodes invariant violation during compaction: holes=%d oldTails=%d", len(holes), len(oldTails))
-	}
-
-	// 1. Delete all tombstones (guaranteed older than cutoff by HAVING clause).
-	if _, err := tx.Exec(ctx, `
-		DELETE FROM stream_nodes WHERE node_address = $1 AND removed_block IS NOT NULL
-	`, nodeAddr); err != nil {
-		return 0, err
-	}
-
-	// 2. Pack old region [0, oldLive) via O(K) swap-and-pop of old live tail rows into freed holes.
-	if len(holes) > 0 {
-		if _, err := tx.Exec(ctx, `
-			UPDATE stream_nodes sn
-			SET idx = m.new_idx
-			FROM unnest($2::bigint[], $3::bigint[]) AS m(old_idx, new_idx)
-			WHERE sn.node_address = $1 AND sn.idx = m.old_idx
-		`, nodeAddr, oldTails, holes); err != nil {
-			return 0, err
-		}
-	}
-
-	// 3. Shift only the R recent rows (created_block >= cutoff, which all sit at idx >= oldLive)
-	//    down to [oldLive, oldLive+R) preserving exact creation order (R27, R30).
-	if _, err := tx.Exec(ctx, `
-		WITH recent AS (
-			SELECT idx AS old_idx, ($3::bigint + ROW_NUMBER() OVER (ORDER BY idx ASC) - 1) AS new_idx
-			FROM stream_nodes
-			WHERE node_address = $1 AND idx >= $3 AND created_block >= $2
-		)
-		UPDATE stream_nodes sn
-		SET idx = -(r.new_idx + 1)
-		FROM recent r
-		WHERE sn.node_address = $1 AND sn.idx = r.old_idx AND r.old_idx <> r.new_idx
-	`, nodeAddr, cutoff, oldLive); err != nil {
-		return 0, err
-	}
-	if _, err := tx.Exec(ctx, `
-		UPDATE stream_nodes
-		SET idx = (-idx) - 1
-		WHERE node_address = $1 AND idx < 0
-	`, nodeAddr); err != nil {
-		return 0, err
-	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return 0, err
-	}
-	return 1, nil
 }
 
 // --- Read Methods ---
@@ -1938,7 +1764,8 @@ func (s *Store) execWriteMethodTx(
 		nodeAddr := vals[0].(common.Address)
 		newURL := vals[1].(string)
 		var opBytes []byte
-		err := tx.QueryRow(ctx, `SELECT operator FROM nodes WHERE node_address = $1 FOR UPDATE`, nodeAddr.Bytes()).Scan(&opBytes)
+		var curURL string
+		err := tx.QueryRow(ctx, `SELECT operator, url FROM nodes WHERE node_address = $1 FOR UPDATE`, nodeAddr.Bytes()).Scan(&opBytes, &curURL)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, &RevertError{Reason: ErrNodeNotFound}
 		}
@@ -1947,6 +1774,9 @@ func (s *Store) execWriteMethodTx(
 		}
 		if common.BytesToAddress(opBytes) != sender {
 			return nil, &RevertError{Reason: ErrBadAuth}
+		}
+		if curURL == newURL {
+			return nil, &RevertError{Reason: ErrBadArg}
 		}
 		if _, err := tx.Exec(ctx, `UPDATE nodes SET url = $1 WHERE node_address = $2`, newURL, nodeAddr.Bytes()); err != nil {
 			return nil, err
@@ -2051,6 +1881,9 @@ func (s *Store) execWriteMethodTx(
 			return nil, &RevertError{Reason: ErrBadAuth}
 		}
 		mgr := vals[0].(common.Address)
+		if mgr == (common.Address{}) {
+			return nil, &RevertError{Reason: ErrBadArg}
+		}
 		tag, err := tx.Exec(ctx, `DELETE FROM config_managers WHERE manager_address = $1`, mgr.Bytes())
 		if err != nil {
 			return nil, err
@@ -2067,6 +1900,9 @@ func (s *Store) execWriteMethodTx(
 		key := vals[0].([32]byte)
 		cfgBlock := vals[1].(uint64)
 		val := vals[2].([]byte)
+		if cfgBlock == math.MaxUint64 || len(val) == 0 {
+			return nil, &RevertError{Reason: ErrBadArg}
+		}
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO config_settings (key, block_number, value) VALUES ($1, $2, $3)
 			ON CONFLICT (key, block_number) DO UPDATE SET value = EXCLUDED.value

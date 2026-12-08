@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"encoding/json"
+	"math"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -632,11 +633,11 @@ func TestSealedVsPendingNonce(t *testing.T) {
 	require.Equal(t, uint64(1), latestAfterSeal)
 }
 
-// TestCompactTombstonesAndSubqueryPagination (R18) verifies that tombstoned nodes serve
-// exact pages via the subquery path and return to the dense O(log N) fast path after compaction.
-func TestCompactTombstonesAndSubqueryPagination(t *testing.T) {
+// TestTombstonedPaginationStability verifies that append-only stream_nodes tombstones
+// preserve exact creation ordering and historical block reads without ever reordering live slots.
+func TestTombstonedPaginationStability(t *testing.T) {
 	ctx := context.Background()
-	store, abis, pool := openTestStore(t)
+	store, abis, _ := openTestStore(t)
 
 	const chainID = uint64(550)
 	regAddr := common.HexToAddress("0x1298c03Fde548dc433a452573E36A713b38A0404")
@@ -678,8 +679,10 @@ func TestCompactTombstonesAndSubqueryPagination(t *testing.T) {
 		data := river.StreamRegistry.PackAllocateStream(sids[i], []common.Address{node1Addr}, gh, []byte("g"))
 		sendAndSealTx(t, ctx, store, client, chainID, node1Key, regAddr, data)
 	}
+	headBeforeMove, err := store.HeadBlock(ctx)
+	require.NoError(t, err)
 
-	// Move sids[1] and sids[3] off node1 -> creates 2 tombstones.
+	// Move sids[1] and sids[3] off node1 -> creates 2 append-only tombstones.
 	data := river.StreamRegistry.PackSetStreamReplicationFactor([]river.SetStreamReplicationFactor{
 		{StreamId: sids[1], Nodes: []common.Address{node2Addr}, ReplicationFactor: 1},
 		{StreamId: sids[3], Nodes: []common.Address{node2Addr}, ReplicationFactor: 1},
@@ -690,78 +693,221 @@ func TestCompactTombstonesAndSubqueryPagination(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, hasTomb)
 
-	// Subquery pagination returns exact remaining 3 streams: sids[0], sids[2], sids[4].
+	// Historical block read BEFORE removal still sees all 5 streams in original order.
+	histCount, err := store.GetStreamCountOnNode(ctx, node1Addr, headBeforeMove.Number, false)
+	require.NoError(t, err)
+	require.Equal(t, uint64(5), histCount)
+	histPage, err := store.GetPaginatedStreamsOnNode(ctx, node1Addr, 0, 5, headBeforeMove.Number, false)
+	require.NoError(t, err)
+	require.Len(t, histPage, 5)
+	for i := 0; i < 5; i++ {
+		require.Equal(t, sids[i], histPage[i].Id)
+	}
+
+	// Latest subquery pagination returns exact remaining 3 streams in strictly preserved order.
 	page, err := store.GetPaginatedStreamsOnNode(ctx, node1Addr, 1, 3, 0, true)
 	require.NoError(t, err)
 	require.Len(t, page, 2)
 	require.Equal(t, sids[2], page[0].Id)
 	require.Equal(t, sids[4], page[1].Id)
 
-	// Compaction with large retention skips recent tombstones.
-	compacted, err := store.CompactTombstones(ctx, 100)
-	require.NoError(t, err)
-	require.Equal(t, 0, compacted)
-
-	// Seal 3 blocks, then append a RECENT stream inside the compaction horizon (R27 regression).
-	for i := 0; i < 3; i++ {
-		_, _, err := store.SealNextBlock(ctx, 0)
-		require.NoError(t, err)
-	}
-	headBeforeRecent, err := store.HeadBlock(ctx)
-	require.NoError(t, err)
-
+	// Append a new stream after tombstones; order remains strictly monotonic.
 	recentSid := [32]byte{0xa1, 0x99}
 	recentGH := crypto.Keccak256Hash([]byte("recent-stream"))
-	recRecent := sendAndSealTx(t, ctx, store, client, chainID, node1Key, regAddr,
+	sendAndSealTx(t, ctx, store, client, chainID, node1Key, regAddr,
 		river.StreamRegistry.PackAllocateStream(recentSid, []common.Address{node1Addr}, recentGH, []byte("g-recent")))
-	recentBlock := recRecent.BlockNumber.Uint64()
 
-	// Verify compaction is a no-op during shadow mode (write_enabled=false) (R22).
-	_, err = pool.Exec(ctx, `UPDATE chain_meta SET write_enabled = FALSE WHERE id = 1`)
+	latestPage, err := store.GetPaginatedStreamsOnNode(ctx, node1Addr, 0, 10, 0, true)
 	require.NoError(t, err)
-	compacted, err = store.CompactTombstones(ctx, 2)
-	require.NoError(t, err)
-	require.Equal(t, 0, compacted, "compaction must skip while write_enabled=false")
+	require.Len(t, latestPage, 4)
+	require.Equal(t, sids[0], latestPage[0].Id)
+	require.Equal(t, sids[2], latestPage[1].Id)
+	require.Equal(t, sids[4], latestPage[2].Id)
+	require.Equal(t, recentSid, latestPage[3].Id)
+}
 
-	// Compact with horizon=2 -> cutoff = recentBlock - 2 (tombstones are older, recentSid is newer than cutoff!).
-	_, err = pool.Exec(ctx, `UPDATE chain_meta SET write_enabled = TRUE WHERE id = 1`)
-	require.NoError(t, err)
-	compacted, err = store.CompactTombstones(ctx, 2)
-	require.NoError(t, err)
-	require.Equal(t, 1, compacted)
+// TestPublicHardeningAndAdminValidation verifies:
+// - Public batch size cap (>20 rejected on public, accepted on internal)
+// - Public /health redacts internal metadata (writeEnabled)
+// - Public TTL cache serves getAllNodes and invalidates on write
+// - Admin validation reverts match Solidity (updateNodeUrl unchanged, setConfiguration empty/maxBlock, removeConfigurationManager zero)
+// - Duplicate stream ALREADY_EXISTS revert through TransactionPool does not advance nonce
+func TestPublicHardeningAndAdminValidation(t *testing.T) {
+	ctx := context.Background()
+	store, abis, _ := openTestStore(t)
 
-	hasTomb, err = store.nodeHasTombstones(ctx, node1Addr)
+	const chainID = uint64(550)
+	regAddr := common.HexToAddress("0x1298c03Fde548dc433a452573E36A713b38A0404")
+	ownerKey, err := crypto.GenerateKey()
 	require.NoError(t, err)
-	require.False(t, hasTomb, "node must return to fast path after compaction")
-
-	var rowCount, maxPlusOne int64
-	require.NoError(t, pool.QueryRow(ctx, `
-		SELECT COUNT(*), COALESCE(MAX(idx) + 1, 0) FROM stream_nodes WHERE node_address = $1
-	`, node1Addr.Bytes()).Scan(&rowCount, &maxPlusOne))
-	require.Equal(t, int64(4), rowCount)
-	require.Equal(t, int64(4), maxPlusOne)
-
-	// R27 assertion: read at block JUST BEFORE recentSid (inside the horizon!) on the fast path!
-	// Count MUST be 3 (not overstated as 4) and page MUST return all 3 old streams with no skipped slot!
-	countBeforeRecent, err := store.GetStreamCountOnNode(ctx, node1Addr, headBeforeRecent.Number, false)
+	ownerAddr := crypto.PubkeyToAddress(ownerKey.PublicKey)
+	opKey, err := crypto.GenerateKey()
 	require.NoError(t, err)
-	require.Equal(t, uint64(3), countBeforeRecent, "R27: count just before recent append must not be overstated")
-
-	pageBeforeRecent, err := store.GetPaginatedStreamsOnNode(ctx, node1Addr, 0, countBeforeRecent, headBeforeRecent.Number, false)
+	opAddr := crypto.PubkeyToAddress(opKey.PublicKey)
+	nodeWallet, err := nodecrypto.NewWallet(ctx)
 	require.NoError(t, err)
-	require.Len(t, pageBeforeRecent, 3, "R27: page just before recent append must not skip any slot")
-	require.ElementsMatch(t, [][32]byte{sids[0], sids[2], sids[4]}, [][32]byte{
-		pageBeforeRecent[0].Id, pageBeforeRecent[1].Id, pageBeforeRecent[2].Id,
+	nodeAddr := nodeWallet.Address
+
+	require.NoError(t, store.EnsureMeta(ctx, chainID, regAddr, ownerAddr, 100, true))
+	srv := NewServer(store, abis, nil, nil)
+	srv.SetCacheTTL(5 * time.Second)
+	intSrv := httptest.NewServer(srv.InternalHandler(nil))
+	defer intSrv.Close()
+	pubSrv := httptest.NewServer(srv.PublicHandler())
+	defer pubSrv.Close()
+
+	// 1. Public /health must not leak writeEnabled; internal /health includes it.
+	pubResp, err := http.Get(pubSrv.URL + "/health")
+	require.NoError(t, err)
+	pubBody := string(mustReadAll(t, pubResp))
+	_ = pubResp.Body.Close()
+	require.Equal(t, http.StatusOK, pubResp.StatusCode)
+	require.Contains(t, pubBody, `"status":"ok"`)
+	require.NotContains(t, pubBody, "writeEnabled")
+
+	intResp, err := http.Get(intSrv.URL + "/health")
+	require.NoError(t, err)
+	intBody := string(mustReadAll(t, intResp))
+	_ = intResp.Body.Close()
+	require.Equal(t, http.StatusOK, intResp.StatusCode)
+	require.Contains(t, intBody, "writeEnabled")
+
+	// 2. Public batch cap: 21 calls rejected on public, accepted on internal; 20 accepted on public.
+	makeBatch := func(n int) []byte {
+		reqs := make([]map[string]any, n)
+		for i := 0; i < n; i++ {
+			reqs[i] = map[string]any{"jsonrpc": "2.0", "id": i + 1, "method": "eth_chainId", "params": []any{}}
+		}
+		b, _ := json.Marshal(reqs)
+		return b
+	}
+	postBatch := func(url string, n int) string {
+		r, err := http.Post(url, "application/json", bytes.NewReader(makeBatch(n)))
+		require.NoError(t, err)
+		defer r.Body.Close()
+		return string(mustReadAll(t, r))
+	}
+	require.Contains(t, postBatch(pubSrv.URL, 21), "invalid batch size")
+	require.NotContains(t, postBatch(pubSrv.URL, 20), "invalid batch size")
+	require.NotContains(t, postBatch(intSrv.URL, 25), "invalid batch size")
+
+	// 3. Setup operator, config manager, node.
+	client, err := ethclient.DialContext(ctx, intSrv.URL)
+	require.NoError(t, err)
+	defer client.Close()
+
+	d, _ := abis.OperatorABI.Pack("approveOperator", opAddr)
+	sendAndSealTx(t, ctx, store, client, chainID, ownerKey, regAddr, d)
+	d, _ = abis.ConfigABI.Pack("approveConfigurationManager", ownerAddr)
+	sendAndSealTx(t, ctx, store, client, chainID, ownerKey, regAddr, d)
+	d, _ = abis.NodeABI.Pack("registerNode", nodeAddr, "https://node1.cache.test", river.NodeStatus_Operational)
+	sendAndSealTx(t, ctx, store, client, chainID, opKey, regAddr, d)
+
+	// 4. Public TTL cache serves getAllNodes and invalidates on write tx.
+	pubClient, err := ethclient.DialContext(ctx, pubSrv.URL)
+	require.NoError(t, err)
+	defer pubClient.Close()
+	pubNodeReg, err := river.NewNodeRegistryV1(regAddr, pubClient)
+	require.NoError(t, err)
+
+	nodes1, err := pubNodeReg.GetAllNodes(&bind.CallOpts{Context: ctx})
+	require.NoError(t, err)
+	require.Len(t, nodes1, 1)
+	require.Equal(t, "https://node1.cache.test", nodes1[0].Url)
+
+	// Update URL -> cache invalidates immediately on write tx.
+	d, _ = abis.NodeABI.Pack("updateNodeUrl", nodeAddr, "https://node1-updated.cache.test")
+	sendAndSealTx(t, ctx, store, client, chainID, opKey, regAddr, d)
+
+	nodes2, err := pubNodeReg.GetAllNodes(&bind.CallOpts{Context: ctx})
+	require.NoError(t, err)
+	require.Equal(t, "https://node1-updated.cache.test", nodes2[0].Url)
+
+	// 5. Admin validation reverts (and verify nonce stays intact on revert).
+	sendExpectRevert := func(key *ecdsa.PrivateKey, calldata []byte, expectedReason string) {
+		t.Helper()
+		from := crypto.PubkeyToAddress(key.PublicKey)
+		nonceBefore, err := client.PendingNonceAt(ctx, from)
+		require.NoError(t, err)
+		tx := types.NewTx(&types.DynamicFeeTx{
+			ChainID:   new(big.Int).SetUint64(chainID),
+			Nonce:     nonceBefore,
+			GasTipCap: big.NewInt(1),
+			GasFeeCap: big.NewInt(1),
+			Gas:       500000,
+			To:        &regAddr,
+			Data:      calldata,
+		})
+		signed, err := types.SignTx(tx, types.LatestSignerForChainID(new(big.Int).SetUint64(chainID)), key)
+		require.NoError(t, err)
+		err = client.SendTransaction(ctx, signed)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), expectedReason)
+		nonceAfter, err := client.PendingNonceAt(ctx, from)
+		require.NoError(t, err)
+		require.Equal(t, nonceBefore, nonceAfter, "nonce must not advance on revert")
+	}
+
+	// updateNodeUrl with unchanged URL -> BAD_ARG
+	d, _ = abis.NodeABI.Pack("updateNodeUrl", nodeAddr, "https://node1-updated.cache.test")
+	sendExpectRevert(opKey, d, ErrBadArg)
+	// removeConfigurationManager(0x0) -> BAD_ARG
+	d, _ = abis.ConfigABI.Pack("removeConfigurationManager", common.Address{})
+	sendExpectRevert(ownerKey, d, ErrBadArg)
+	// setConfiguration with empty value -> BAD_ARG
+	cfgKey := crypto.Keccak256Hash([]byte("test.key"))
+	d, _ = abis.ConfigABI.Pack("setConfiguration", [32]byte(cfgKey), uint64(1), []byte{})
+	sendExpectRevert(ownerKey, d, ErrBadArg)
+	// setConfiguration with maxUint64 block -> BAD_ARG
+	d, _ = abis.ConfigABI.Pack("setConfiguration", [32]byte(cfgKey), uint64(math.MaxUint64), []byte{0x01})
+	sendExpectRevert(ownerKey, d, ErrBadArg)
+
+	// 6. Duplicate stream ALREADY_EXISTS through real RiverRegistryContract + TransactionPool.
+	nodeMetrics := infra.NewMetricsFactory(prometheus.NewRegistry(), "river", "test")
+	bc, err := nodecrypto.NewBlockchain(ctx, &config.ChainConfig{
+		NetworkUrl:  intSrv.URL,
+		ChainId:     chainID,
+		BlockTimeMs: 50,
+	}, nodeWallet, nodeMetrics, nil)
+	require.NoError(t, err)
+	defer bc.Close()
+
+	// Background block sealer for the TransactionPool receipt waiter.
+	sealCtx, cancelSeal := context.WithCancel(ctx)
+	defer cancelSeal()
+	go func() {
+		tk := time.NewTicker(30 * time.Millisecond)
+		defer tk.Stop()
+		for {
+			select {
+			case <-sealCtx.Done():
+				return
+			case <-tk.C:
+				_, _, _ = store.SealNextBlock(sealCtx, 0)
+			}
+		}
+	}()
+
+	regContract, err := registries.NewRiverRegistryContract(ctx, bc, &config.ContractConfig{Address: regAddr}, &config.RiverRegistryConfig{
+		PageSize: 100,
 	})
-
-	// And at recentBlock / latest, all 4 streams (with recentSid at idx 3) are returned!
-	fastPage, err := store.GetPaginatedStreamsOnNode(ctx, node1Addr, 0, 10, recentBlock, false)
 	require.NoError(t, err)
-	require.Len(t, fastPage, 4)
-	require.Equal(t, recentSid, fastPage[3].Id, "R27: recent stream must stay after old region")
-	require.ElementsMatch(t, [][32]byte{sids[0], sids[2], sids[4], recentSid}, [][32]byte{
-		fastPage[0].Id, fastPage[1].Id, fastPage[2].Id, fastPage[3].Id,
-	})
+
+	var dupID shared.StreamId
+	dupID[0] = 0xa1
+	dupID[1] = 0x42
+	genHash := crypto.Keccak256Hash([]byte("dup-genesis"))
+	require.NoError(t, regContract.AllocateStream(ctx, dupID, []common.Address{nodeAddr}, genHash, []byte("gen")))
+
+	// Second allocation of the same stream ID MUST fail with ALREADY_EXISTS and leave nonce usable for a fresh stream.
+	err = regContract.AllocateStream(ctx, dupID, []common.Address{nodeAddr}, genHash, []byte("gen"))
+	require.Error(t, err)
+	require.Contains(t, err.Error(), ErrAlreadyExists)
+
+	var freshID shared.StreamId
+	freshID[0] = 0xa1
+	freshID[1] = 0x43
+	require.NoError(t, regContract.AllocateStream(ctx, freshID, []common.Address{nodeAddr}, genHash, []byte("gen2")))
 }
 
 // TestFollowLogs_MissingTrieNodeFallback (R17) verifies FollowLogs survives a non-archive
@@ -903,11 +1049,20 @@ func TestFollowLogs_MissingTrieNodeFallback(t *testing.T) {
 	require.Equal(t, uint64(0), gotA.LastMiniblockNum)
 	require.Equal(t, []byte("genesis-A-bytes"), genBytesA)
 
-	gotB, _, genBytesB, err := dstStore.GetStreamWithGenesis(ctx, sidB, 0, true)
+	gotB, gotGenHashB, genBytesB, err := dstStore.GetStreamWithGenesis(ctx, sidB, 0, true)
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), gotB.LastMiniblockNum)
 	require.Equal(t, mb1B, common.Hash(gotB.LastMiniblockHash))
+	require.Equal(t, genB, common.Hash(gotGenHashB), "follower must preserve true genesis_miniblock_hash even after mb advances past 0")
 	require.Empty(t, genBytesB)
+
+	// Strengthened VerifyParity (including raw eth_call ABI byte-diff & NOT_FOUND revert) must pass against pruning proxy.
+	require.NoError(t, VerifyParity(ctx, dstStore, abis, VerifyOptions{
+		RPCURL:       pruningProxy.URL,
+		RegistryAddr: regAddr,
+		SampleSize:   10,
+		Pinned:       false,
+	}, nil))
 }
 
 func mustReadAll(t *testing.T, resp *http.Response) []byte {
