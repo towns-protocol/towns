@@ -323,10 +323,17 @@ func (s *Store) PruneOldHistory(ctx context.Context, retentionBlocks uint64) err
 }
 
 // CompactTombstones removes stream_nodes tombstones older than retentionBlocks behind head
-// and fills freed slots using O(K) swap-and-pop from the tail (only moving live rows with
-// idx >= liveCount into tombstone slots < liveCount), returning the node to the O(log N)
-// range-scan fast path without rewriting the full table (R18, R22, R23).
-// Never runs while write_enabled=false (shadow mode) and caps work to 1 node per call with a 5s timeout.
+// using an O(K + R) two-region compaction (R18, R22, R23, R27):
+//  1. Old region (created_block < cutoff): deletes tombstones and swap-and-pops only old live
+//     tail rows (created_block < cutoff, idx >= oldLive) into freed slots (< oldLive), packing
+//     all old live rows densely into [0, oldLive).
+//  2. Recent region (created_block >= cutoff): shifts only the R recent rows created within the
+//     horizon down to [oldLive, oldLive+R) preserving exact idx order.
+//
+// This guarantees every read at block B >= cutoff still sees a contiguous prefix [0, count(B))
+// on the O(log N) fast path, while touching only O(tombstones + recent_1h_rows) instead of the
+// full node table. Never runs while write_enabled=false; handles 1 randomly chosen eligible node
+// per call with per-statement 5s statement_timeout and 2s lock_timeout (R28, R29).
 func (s *Store) CompactTombstones(ctx context.Context, retentionBlocks uint64) (int, error) {
 	head, err := s.HeadBlock(ctx)
 	if err != nil || head.Number <= retentionBlocks {
@@ -348,6 +355,9 @@ func (s *Store) CompactTombstones(ctx context.Context, retentionBlocks uint64) (
 		return 0, nil
 	}
 
+	if _, err := tx.Exec(ctx, `SET LOCAL lock_timeout = '2000'`); err != nil {
+		return 0, err
+	}
 	if _, err := tx.Exec(ctx, `SET LOCAL statement_timeout = '5000'`); err != nil {
 		return 0, err
 	}
@@ -361,7 +371,7 @@ func (s *Store) CompactTombstones(ctx context.Context, retentionBlocks uint64) (
 		return 0, nil
 	}
 
-	// Pick at most 1 eligible node per tick to bound lock hold time (R23).
+	// Pick at most 1 eligible node in random order so one bad node cannot starve others (R23, R29).
 	var nodeAddr []byte
 	err = tx.QueryRow(ctx, `
 		SELECT node_address
@@ -369,6 +379,7 @@ func (s *Store) CompactTombstones(ctx context.Context, retentionBlocks uint64) (
 		WHERE removed_block IS NOT NULL
 		GROUP BY node_address
 		HAVING MAX(removed_block) < $1
+		ORDER BY random()
 		LIMIT 1
 	`, cutoff).Scan(&nodeAddr)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -378,19 +389,22 @@ func (s *Store) CompactTombstones(ctx context.Context, retentionBlocks uint64) (
 		return 0, err
 	}
 
-	var liveCount int64
+	var oldLive int64
 	if err := tx.QueryRow(ctx, `
-		SELECT COUNT(*) FROM stream_nodes WHERE node_address = $1 AND removed_block IS NULL
-	`, nodeAddr).Scan(&liveCount); err != nil {
+		SELECT COUNT(*) FROM stream_nodes
+		WHERE node_address = $1 AND removed_block IS NULL AND created_block < $2
+	`, nodeAddr, cutoff).Scan(&oldLive); err != nil {
 		return 0, err
 	}
 
-	// Collect tombstone slots below liveCount (holes to fill) and live tail rows at >= liveCount.
+	// Collect old tombstone slots < oldLive (holes) and old live rows >= oldLive (oldTails).
+	// Since all created_block < cutoff rows occupy a contiguous prefix before created_block >= cutoff,
+	// len(holes) == len(oldTails) always holds.
 	holeRows, err := tx.Query(ctx, `
 		SELECT idx FROM stream_nodes
 		WHERE node_address = $1 AND removed_block IS NOT NULL AND idx < $2
 		ORDER BY idx ASC
-	`, nodeAddr, liveCount)
+	`, nodeAddr, oldLive)
 	if err != nil {
 		return 0, err
 	}
@@ -410,45 +424,70 @@ func (s *Store) CompactTombstones(ctx context.Context, retentionBlocks uint64) (
 
 	tailRows, err := tx.Query(ctx, `
 		SELECT idx FROM stream_nodes
-		WHERE node_address = $1 AND removed_block IS NULL AND idx >= $2
+		WHERE node_address = $1 AND removed_block IS NULL AND created_block < $2 AND idx >= $3
 		ORDER BY idx DESC
-	`, nodeAddr, liveCount)
+	`, nodeAddr, cutoff, oldLive)
 	if err != nil {
 		return 0, err
 	}
-	var tails []int64
+	var oldTails []int64
 	for tailRows.Next() {
 		var ti int64
 		if err := tailRows.Scan(&ti); err != nil {
 			tailRows.Close()
 			return 0, err
 		}
-		tails = append(tails, ti)
+		oldTails = append(oldTails, ti)
 	}
 	tailRows.Close()
 	if err := tailRows.Err(); err != nil {
 		return 0, err
 	}
 
-	// Delete all tombstones first, freeing every slot in `holes` with zero PK collisions.
+	if len(holes) != len(oldTails) {
+		return 0, fmt.Errorf("stream_nodes invariant violation during compaction: holes=%d oldTails=%d", len(holes), len(oldTails))
+	}
+
+	// 1. Delete all tombstones (guaranteed older than cutoff by HAVING clause).
 	if _, err := tx.Exec(ctx, `
 		DELETE FROM stream_nodes WHERE node_address = $1 AND removed_block IS NOT NULL
 	`, nodeAddr); err != nil {
 		return 0, err
 	}
 
-	if len(holes) == len(tails) && len(holes) > 0 {
-		// O(K) single-statement swap-and-pop moving only tail live rows into freed holes.
+	// 2. Pack old region [0, oldLive) via O(K) swap-and-pop of old live tail rows into freed holes.
+	if len(holes) > 0 {
 		if _, err := tx.Exec(ctx, `
 			UPDATE stream_nodes sn
 			SET idx = m.new_idx
 			FROM unnest($2::bigint[], $3::bigint[]) AS m(old_idx, new_idx)
 			WHERE sn.node_address = $1 AND sn.idx = m.old_idx
-		`, nodeAddr, tails, holes); err != nil {
+		`, nodeAddr, oldTails, holes); err != nil {
 			return 0, err
 		}
-	} else if len(holes) != len(tails) {
-		return 0, fmt.Errorf("stream_nodes invariant violation during compaction: holes=%d tails=%d", len(holes), len(tails))
+	}
+
+	// 3. Shift only the R recent rows (created_block >= cutoff) down to [oldLive, oldLive+R)
+	//    preserving exact creation order so reads at any block B >= cutoff see a contiguous prefix (R27).
+	if _, err := tx.Exec(ctx, `
+		WITH recent AS (
+			SELECT idx AS old_idx, ($3::bigint + ROW_NUMBER() OVER (ORDER BY idx ASC) - 1) AS new_idx
+			FROM stream_nodes
+			WHERE node_address = $1 AND created_block >= $2
+		)
+		UPDATE stream_nodes sn
+		SET idx = -(r.new_idx + 1)
+		FROM recent r
+		WHERE sn.node_address = $1 AND sn.idx = r.old_idx AND r.old_idx <> r.new_idx
+	`, nodeAddr, cutoff, oldLive); err != nil {
+		return 0, err
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE stream_nodes
+		SET idx = (-idx) - 1
+		WHERE node_address = $1 AND idx < 0
+	`, nodeAddr); err != nil {
+		return 0, err
 	}
 
 	if err := tx.Commit(ctx); err != nil {

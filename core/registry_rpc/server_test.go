@@ -702,20 +702,31 @@ func TestCompactTombstonesAndSubqueryPagination(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 0, compacted)
 
-	// Seal 3 blocks. First verify compaction is a no-op during shadow mode (write_enabled=false) (R22).
+	// Seal 3 blocks, then append a RECENT stream inside the compaction horizon (R27 regression).
 	for i := 0; i < 3; i++ {
 		_, _, err := store.SealNextBlock(ctx, 0)
 		require.NoError(t, err)
 	}
+	headBeforeRecent, err := store.HeadBlock(ctx)
+	require.NoError(t, err)
+
+	recentSid := [32]byte{0xa1, 0x99}
+	recentGH := crypto.Keccak256Hash([]byte("recent-stream"))
+	recRecent := sendAndSealTx(t, ctx, store, client, chainID, node1Key, regAddr,
+		river.StreamRegistry.PackAllocateStream(recentSid, []common.Address{node1Addr}, recentGH, []byte("g-recent")))
+	recentBlock := recRecent.BlockNumber.Uint64()
+
+	// Verify compaction is a no-op during shadow mode (write_enabled=false) (R22).
 	_, err = pool.Exec(ctx, `UPDATE chain_meta SET write_enabled = FALSE WHERE id = 1`)
 	require.NoError(t, err)
-	compacted, err = store.CompactTombstones(ctx, 1)
+	compacted, err = store.CompactTombstones(ctx, 2)
 	require.NoError(t, err)
 	require.Equal(t, 0, compacted, "compaction must skip while write_enabled=false")
 
+	// Compact with horizon=2 -> cutoff = recentBlock - 2 (tombstones are older, recentSid is newer than cutoff!).
 	_, err = pool.Exec(ctx, `UPDATE chain_meta SET write_enabled = TRUE WHERE id = 1`)
 	require.NoError(t, err)
-	compacted, err = store.CompactTombstones(ctx, 1)
+	compacted, err = store.CompactTombstones(ctx, 2)
 	require.NoError(t, err)
 	require.Equal(t, 1, compacted)
 
@@ -727,14 +738,30 @@ func TestCompactTombstonesAndSubqueryPagination(t *testing.T) {
 	require.NoError(t, pool.QueryRow(ctx, `
 		SELECT COUNT(*), COALESCE(MAX(idx) + 1, 0) FROM stream_nodes WHERE node_address = $1
 	`, node1Addr.Bytes()).Scan(&rowCount, &maxPlusOne))
-	require.Equal(t, int64(3), rowCount)
-	require.Equal(t, int64(3), maxPlusOne)
+	require.Equal(t, int64(4), rowCount)
+	require.Equal(t, int64(4), maxPlusOne)
 
-	fastPage, err := store.GetPaginatedStreamsOnNode(ctx, node1Addr, 0, 10, 0, true)
+	// R27 assertion: read at block JUST BEFORE recentSid (inside the horizon!) on the fast path!
+	// Count MUST be 3 (not overstated as 4) and page MUST return all 3 old streams with no skipped slot!
+	countBeforeRecent, err := store.GetStreamCountOnNode(ctx, node1Addr, headBeforeRecent.Number, false)
 	require.NoError(t, err)
-	require.Len(t, fastPage, 3)
-	gotIDs := [][32]byte{fastPage[0].Id, fastPage[1].Id, fastPage[2].Id}
-	require.ElementsMatch(t, [][32]byte{sids[0], sids[2], sids[4]}, gotIDs)
+	require.Equal(t, uint64(3), countBeforeRecent, "R27: count just before recent append must not be overstated")
+
+	pageBeforeRecent, err := store.GetPaginatedStreamsOnNode(ctx, node1Addr, 0, countBeforeRecent, headBeforeRecent.Number, false)
+	require.NoError(t, err)
+	require.Len(t, pageBeforeRecent, 3, "R27: page just before recent append must not skip any slot")
+	require.ElementsMatch(t, [][32]byte{sids[0], sids[2], sids[4]}, [][32]byte{
+		pageBeforeRecent[0].Id, pageBeforeRecent[1].Id, pageBeforeRecent[2].Id,
+	})
+
+	// And at recentBlock / latest, all 4 streams (with recentSid at idx 3) are returned!
+	fastPage, err := store.GetPaginatedStreamsOnNode(ctx, node1Addr, 0, 10, recentBlock, false)
+	require.NoError(t, err)
+	require.Len(t, fastPage, 4)
+	require.Equal(t, recentSid, fastPage[3].Id, "R27: recent stream must stay after old region")
+	require.ElementsMatch(t, [][32]byte{sids[0], sids[2], sids[4], recentSid}, [][32]byte{
+		fastPage[0].Id, fastPage[1].Id, fastPage[2].Id, fastPage[3].Id,
+	})
 }
 
 // TestFollowLogs_MissingTrieNodeFallback (R17) verifies FollowLogs survives a non-archive
