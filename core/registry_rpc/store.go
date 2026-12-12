@@ -92,7 +92,7 @@ func (s *Store) EnsureMeta(
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback(ctx)
+	defer func() { _ = tx.Rollback(ctx) }()
 
 	_, err = tx.Exec(ctx, `
 		INSERT INTO chain_meta (id, chain_id, registry_address, owner_address, last_node_index, write_enabled, last_synced_block)
@@ -153,12 +153,13 @@ func (s *Store) PromoteAuthoritative(ctx context.Context, blockOffset uint64) (u
 	if err != nil {
 		return 0, err
 	}
-	defer tx.Rollback(ctx)
+	defer func() { _ = tx.Rollback(ctx) }()
 
 	var chainID, lastSynced int64
+	var enabled, completed bool
 	if err := tx.QueryRow(ctx, `
-		SELECT chain_id, last_synced_block FROM chain_meta WHERE id = 1 FOR UPDATE
-	`).Scan(&chainID, &lastSynced); err != nil {
+		SELECT chain_id, last_synced_block, write_enabled, export_completed FROM chain_meta WHERE id = 1 FOR UPDATE
+	`).Scan(&chainID, &lastSynced, &enabled, &completed); err != nil {
 		return 0, err
 	}
 
@@ -167,7 +168,16 @@ func (s *Store) PromoteAuthoritative(ctx context.Context, blockOffset uint64) (u
 		return 0, err
 	}
 
+	if enabled {
+		return uint64(curHead), nil
+	}
+	if !completed {
+		return 0, errors.New("refusing to promote an incomplete or limited export")
+	}
 	base := max(curHead, lastSynced)
+	if blockOffset > uint64(math.MaxInt64-base) {
+		return 0, errors.New("block offset out of range")
+	}
 	newHead := uint64(base) + blockOffset
 	if newHead <= uint64(curHead) {
 		newHead = uint64(curHead) + 1
@@ -256,7 +266,7 @@ func (s *Store) SealNextBlock(ctx context.Context, interval time.Duration) (bool
 	if err != nil {
 		return false, 0, err
 	}
-	defer tx.Rollback(ctx)
+	defer func() { _ = tx.Rollback(ctx) }()
 
 	var gotLock bool
 	if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock($1)`, blockTickerAdvisoryLockID).Scan(&gotLock); err != nil {
@@ -311,6 +321,9 @@ func (s *Store) PruneOldHistory(ctx context.Context, retentionBlocks uint64) err
 		return err
 	}
 	cutoff := int64(head.Number - retentionBlocks)
+	if _, err := s.pool.Exec(ctx, `DELETE FROM stream_history WHERE block_num <= $1`, cutoff); err != nil {
+		return err
+	}
 	if _, err := s.pool.Exec(ctx, `DELETE FROM event_logs WHERE block_num < $1`, cutoff); err != nil {
 		return err
 	}
@@ -342,12 +355,15 @@ func encodeAddresses(addrs []common.Address) [][]byte {
 }
 
 func (s *Store) effectiveBlockNum(ctx context.Context, blockNum uint64, isLatest bool) (uint64, error) {
-	if !isLatest {
-		return blockNum, nil
-	}
 	head, err := s.HeadBlock(ctx)
 	if err != nil {
 		return 0, err
+	}
+	if !isLatest && blockNum > head.Number {
+		return 0, fmt.Errorf("block %d is not sealed", blockNum)
+	}
+	if !isLatest {
+		return blockNum, nil
 	}
 	return head.Number, nil
 }
@@ -364,58 +380,21 @@ func (s *Store) IsStream(ctx context.Context, streamID [32]byte, blockNum uint64
 	return exists, err
 }
 
-func (s *Store) GetStream(ctx context.Context, streamID [32]byte, blockNum uint64, isLatest bool) (river.Stream, error) {
-	effBlock, err := s.effectiveBlockNum(ctx, blockNum, isLatest)
-	if err != nil {
-		return river.Stream{}, err
-	}
-	var (
-		mbHash       []byte
-		mbNum        int64
-		reserved0    int64
-		flags        int64
-		nodeBytes    [][]byte
-		createdBlock int64
-	)
-	err = s.pool.QueryRow(ctx, `
-		SELECT last_miniblock_hash, last_miniblock_num, reserved0, flags, nodes, created_block
-		FROM streams WHERE stream_id = $1
-	`, streamID[:]).Scan(&mbHash, &mbNum, &reserved0, &flags, &nodeBytes, &createdBlock)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return river.Stream{}, &RevertError{Reason: ErrNotFound}
-	}
-	if err != nil {
-		return river.Stream{}, err
-	}
-	if uint64(createdBlock) > effBlock {
-		return river.Stream{}, &RevertError{Reason: ErrNotFound}
-	}
+// Use a single statement snapshot. OFFSET 0 keeps Postgres from expanding
+// the composite expression (and looking up history) once per output column.
+const streamSnapshot = ` CROSS JOIN LATERAL (
+ SELECT CASE WHEN st.updated_block <= snap.height THEN st
+ ELSE prior_stream(st.stream_id, snap.height) END AS v OFFSET 0
+) version `
 
-	var prevNodes [][]byte
-	var prevRes0 int64
-	herr := s.pool.QueryRow(ctx, `
-		SELECT prev_nodes, prev_reserved0
-		FROM stream_placement_history
-		WHERE stream_id = $1 AND block_num > $2
-		ORDER BY block_num ASC
-		LIMIT 1
-	`, streamID[:], int64(effBlock)).Scan(&prevNodes, &prevRes0)
-	if herr == nil {
-		nodeBytes = prevNodes
-		reserved0 = prevRes0
-	} else if !errors.Is(herr, pgx.ErrNoRows) {
-		return river.Stream{}, herr
-	}
-
-	var hash32 [32]byte
-	copy(hash32[:], mbHash)
-	return river.Stream{
-		LastMiniblockHash: hash32,
-		LastMiniblockNum:  uint64(mbNum),
-		Reserved0:         uint64(reserved0),
-		Flags:             uint64(flags),
-		Nodes:             decodeAddresses(nodeBytes),
-	}, nil
+func (s *Store) GetStream(
+	ctx context.Context,
+	streamID [32]byte,
+	blockNum uint64,
+	isLatest bool,
+) (river.Stream, error) {
+	st, _, _, err := s.GetStreamWithGenesis(ctx, streamID, blockNum, isLatest)
+	return st, err
 }
 
 func (s *Store) GetStreamWithGenesis(
@@ -439,10 +418,11 @@ func (s *Store) GetStreamWithGenesis(
 		createdBlock int64
 	)
 	err = s.pool.QueryRow(ctx, `
-		SELECT last_miniblock_hash, last_miniblock_num, reserved0, flags, nodes,
-		       genesis_miniblock_hash, genesis_miniblock, created_block
-		FROM streams WHERE stream_id = $1
-	`, streamID[:]).Scan(&mbHash, &mbNum, &reserved0, &flags, &nodeBytes, &genHashBytes, &genMB, &createdBlock)
+		SELECT (v).last_miniblock_hash, (v).last_miniblock_num, (v).reserved0, (v).flags, (v).nodes,
+		       (v).genesis_miniblock_hash, (v).genesis_miniblock, (v).created_block
+		FROM streams st CROSS JOIN (VALUES ($2::bigint)) snap(height) `+streamSnapshot+`
+		WHERE st.stream_id = $1 AND st.created_block <= $2
+	`, streamID[:], int64(effBlock)).Scan(&mbHash, &mbNum, &reserved0, &flags, &nodeBytes, &genHashBytes, &genMB, &createdBlock)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return river.Stream{}, [32]byte{}, nil, &RevertError{Reason: ErrNotFound}
 	}
@@ -489,7 +469,12 @@ func (s *Store) nodeHasTombstones(ctx context.Context, node common.Address) (boo
 	return has, err
 }
 
-func (s *Store) GetStreamCountOnNode(ctx context.Context, node common.Address, blockNum uint64, isLatest bool) (uint64, error) {
+func (s *Store) GetStreamCountOnNode(
+	ctx context.Context,
+	node common.Address,
+	blockNum uint64,
+	isLatest bool,
+) (uint64, error) {
 	effBlock, err := s.effectiveBlockNum(ctx, blockNum, isLatest)
 	if err != nil {
 		return 0, err
@@ -534,8 +519,8 @@ func (s *Store) GetPaginatedStreams(
 	effectiveStop := min(stop, total)
 
 	rows, err := s.pool.Query(ctx, `
-		SELECT stream_id, last_miniblock_hash, last_miniblock_num, reserved0, flags, nodes
-		FROM streams
+		SELECT st.stream_id, (v).last_miniblock_hash, (v).last_miniblock_num, (v).reserved0, (v).flags, (v).nodes
+		FROM streams st CROSS JOIN (VALUES ($3::bigint)) snap(height) `+streamSnapshot+`
 		WHERE idx >= $1 AND idx < $2 AND created_block <= $3
 		ORDER BY idx ASC
 	`, int64(start), int64(effectiveStop), int64(effBlock))
@@ -594,10 +579,11 @@ func (s *Store) GetPaginatedStreamsOnNode(
 	if !hasTombstones {
 		// Common case: zero removals on this node -> O(log N) primary-key range scan.
 		rows, err = s.pool.Query(ctx, `
-			SELECT st.stream_id, st.last_miniblock_hash, st.last_miniblock_num, st.reserved0, st.flags, st.nodes
+			SELECT st.stream_id, (v).last_miniblock_hash, (v).last_miniblock_num, (v).reserved0, (v).flags, (v).nodes
 			FROM stream_nodes sn
 			JOIN streams st ON st.stream_id = sn.stream_id
-			WHERE sn.node_address = $1 AND sn.idx >= $2 AND sn.idx < $3 AND sn.created_block <= $4
+			CROSS JOIN (VALUES ($4::bigint)) snap(height) `+streamSnapshot+`
+			WHERE sn.node_address = $1 AND sn.idx >= $2 AND sn.idx < $3 AND sn.created_block <= $4 AND (sn.removed_block IS NULL OR sn.removed_block > $4)
 			ORDER BY sn.idx ASC
 		`, node.Bytes(), int64(start), int64(stop), int64(effBlock))
 	} else {
@@ -614,9 +600,10 @@ func (s *Store) GetPaginatedStreamsOnNode(
 				ORDER BY idx ASC
 				OFFSET $3 LIMIT $4
 			)
-			SELECT st.stream_id, st.last_miniblock_hash, st.last_miniblock_num, st.reserved0, st.flags, st.nodes
+			SELECT st.stream_id, (v).last_miniblock_hash, (v).last_miniblock_num, (v).reserved0, (v).flags, (v).nodes
 			FROM page p
 			JOIN streams st ON st.stream_id = p.stream_id
+			CROSS JOIN (VALUES ($2::bigint)) snap(height) `+streamSnapshot+`
 			ORDER BY p.idx ASC
 		`, node.Bytes(), int64(effBlock), int64(start), int64(limit))
 	}
@@ -720,7 +707,8 @@ func (s *Store) GetNode(ctx context.Context, addr common.Address) (river.Node, e
 
 func (s *Store) IsNode(ctx context.Context, addr common.Address) (bool, error) {
 	var exists bool
-	err := s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM nodes WHERE node_address = $1)`, addr.Bytes()).Scan(&exists)
+	err := s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM nodes WHERE node_address = $1)`, addr.Bytes()).
+		Scan(&exists)
 	return exists, err
 }
 
@@ -749,7 +737,8 @@ func (s *Store) GetAllNodeAddresses(ctx context.Context) ([]common.Address, erro
 
 func (s *Store) IsOperator(ctx context.Context, addr common.Address) (bool, error) {
 	var exists bool
-	err := s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM operators WHERE operator_address = $1)`, addr.Bytes()).Scan(&exists)
+	err := s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM operators WHERE operator_address = $1)`, addr.Bytes()).
+		Scan(&exists)
 	return exists, err
 }
 
@@ -836,7 +825,8 @@ func (s *Store) ConfigurationExists(ctx context.Context, key [32]byte) (bool, er
 
 func (s *Store) IsConfigurationManager(ctx context.Context, addr common.Address) (bool, error) {
 	var exists bool
-	err := s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM config_managers WHERE manager_address = $1)`, addr.Bytes()).Scan(&exists)
+	err := s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM config_managers WHERE manager_address = $1)`, addr.Bytes()).
+		Scan(&exists)
 	return exists, err
 }
 
@@ -1033,7 +1023,11 @@ func (s *Store) ExecuteSignedTx(ctx context.Context, rawTxBytes []byte) (common.
 	}
 
 	if tx.To() == nil || *tx.To() != meta.RegistryAddress {
-		return common.Hash{}, fmt.Errorf("unsupported tx target address %v (expected %s)", tx.To(), meta.RegistryAddress.Hex())
+		return common.Hash{}, fmt.Errorf(
+			"unsupported tx target address %v (expected %s)",
+			tx.To(),
+			meta.RegistryAddress.Hex(),
+		)
 	}
 
 	calldata := tx.Data()
@@ -1051,7 +1045,7 @@ func (s *Store) ExecuteSignedTx(ctx context.Context, rawTxBytes []byte) (common.
 	if err != nil {
 		return common.Hash{}, err
 	}
-	defer pgTx.Rollback(ctx)
+	defer func() { _ = pgTx.Rollback(ctx) }()
 
 	// Serialize open-block writes and block sealing under row lock on chain_meta.
 	var chainID int64
@@ -1111,7 +1105,17 @@ func (s *Store) ExecuteSignedTx(ctx context.Context, rawTxBytes []byte) (common.
 	// On Solidity revert, rollback the SQL transaction and return the RevertError directly
 	// without advancing sender nonce (matching go-ethereum EstimateGas/txpool rejection behavior).
 	ownerAddr := common.BytesToAddress(ownerBytes)
-	emittedLogs, execErr := s.execWriteMethodTx(ctx, pgTx, binding, calldata[4:], sender, ownerAddr, meta.RegistryAddress, openBlockNum, uint32(lastNodeIdx))
+	emittedLogs, execErr := s.execWriteMethodTx(
+		ctx,
+		pgTx,
+		binding,
+		calldata[4:],
+		sender,
+		ownerAddr,
+		meta.RegistryAddress,
+		openBlockNum,
+		uint32(lastNodeIdx),
+	)
 	if execErr != nil {
 		return common.Hash{}, execErr
 	}
@@ -1412,7 +1416,13 @@ func (s *Store) execWriteMethodTx(
 				FROM streams WHERE stream_id = $1 FOR UPDATE
 			`, mb.StreamId[:]).Scan(&curHashBytes, &curNum, &curFlags)
 			if errors.Is(err, pgx.ErrNoRows) {
-				ev, err := s.abis.MakeStreamLastMiniblockUpdateFailedLog(contractAddr, mb.StreamId, mb.LastMiniblockHash, mb.LastMiniblockNum, ErrNotFound)
+				ev, err := s.abis.MakeStreamLastMiniblockUpdateFailedLog(
+					contractAddr,
+					mb.StreamId,
+					mb.LastMiniblockHash,
+					mb.LastMiniblockNum,
+					ErrNotFound,
+				)
 				if err != nil {
 					return nil, err
 				}
@@ -1424,7 +1434,13 @@ func (s *Store) execWriteMethodTx(
 			}
 
 			if (uint64(curFlags) & river.StreamFlagSealed) != 0 {
-				ev, err := s.abis.MakeStreamLastMiniblockUpdateFailedLog(contractAddr, mb.StreamId, mb.LastMiniblockHash, mb.LastMiniblockNum, ErrStreamSealed)
+				ev, err := s.abis.MakeStreamLastMiniblockUpdateFailedLog(
+					contractAddr,
+					mb.StreamId,
+					mb.LastMiniblockHash,
+					mb.LastMiniblockNum,
+					ErrStreamSealed,
+				)
 				if err != nil {
 					return nil, err
 				}
@@ -1435,7 +1451,13 @@ func (s *Store) execWriteMethodTx(
 			var curHash [32]byte
 			copy(curHash[:], curHashBytes)
 			if uint64(curNum)+1 != mb.LastMiniblockNum || curHash != mb.PrevMiniBlockHash {
-				ev, err := s.abis.MakeStreamLastMiniblockUpdateFailedLog(contractAddr, mb.StreamId, mb.LastMiniblockHash, mb.LastMiniblockNum, ErrBadArg)
+				ev, err := s.abis.MakeStreamLastMiniblockUpdateFailedLog(
+					contractAddr,
+					mb.StreamId,
+					mb.LastMiniblockHash,
+					mb.LastMiniblockNum,
+					ErrBadArg,
+				)
 				if err != nil {
 					return nil, err
 				}
@@ -1470,7 +1492,11 @@ func (s *Store) execWriteMethodTx(
 		if err != nil {
 			return nil, err
 		}
-		ev, err := s.abis.MakeStreamUpdatedLog(contractAddr, river.StreamUpdatedEventTypeLastMiniblockBatchUpdated, inner)
+		ev, err := s.abis.MakeStreamUpdatedLog(
+			contractAddr,
+			river.StreamUpdatedEventTypeLastMiniblockBatchUpdated,
+			inner,
+		)
 		if err != nil {
 			return nil, err
 		}
@@ -1504,14 +1530,6 @@ func (s *Store) execWriteMethodTx(
 			if n == nodeAddr {
 				return nil, &RevertError{Reason: ErrAlreadyExists}
 			}
-		}
-
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO stream_placement_history (stream_id, block_num, prev_nodes, prev_reserved0)
-			VALUES ($1, $2, $3, $4)
-			ON CONFLICT (stream_id, block_num) DO NOTHING
-		`, streamID[:], int64(blockNum), nodeBytes, res0); err != nil {
-			return nil, err
 		}
 
 		nodes = append(nodes, nodeAddr)
@@ -1578,14 +1596,6 @@ func (s *Store) execWriteMethodTx(
 			return nil, &RevertError{Reason: ErrNodeNotFound}
 		}
 
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO stream_placement_history (stream_id, block_num, prev_nodes, prev_reserved0)
-			VALUES ($1, $2, $3, $4)
-			ON CONFLICT (stream_id, block_num) DO NOTHING
-		`, streamID[:], int64(blockNum), nodeBytes, res0); err != nil {
-			return nil, err
-		}
-
 		nodes[foundIdx] = nodes[len(nodes)-1]
 		nodes = nodes[:len(nodes)-1]
 		newRes0 := calcReserved0(uint64(res0), uint8(len(nodes)))
@@ -1646,13 +1656,6 @@ func (s *Store) execWriteMethodTx(
 				return nil, &RevertError{Reason: ErrNotFound}
 			}
 			if err != nil {
-				return nil, err
-			}
-			if _, err := tx.Exec(ctx, `
-				INSERT INTO stream_placement_history (stream_id, block_num, prev_nodes, prev_reserved0)
-				VALUES ($1, $2, $3, $4)
-				ON CONFLICT (stream_id, block_num) DO NOTHING
-			`, req.StreamId[:], int64(blockNum), oldNodeBytes, res0); err != nil {
 				return nil, err
 			}
 
@@ -1735,7 +1738,8 @@ func (s *Store) execWriteMethodTx(
 		newStatus := vals[1].(uint8)
 		var curStatus int16
 		var opBytes []byte
-		err := tx.QueryRow(ctx, `SELECT status, operator FROM nodes WHERE node_address = $1 FOR UPDATE`, nodeAddr.Bytes()).Scan(&curStatus, &opBytes)
+		err := tx.QueryRow(ctx, `SELECT status, operator FROM nodes WHERE node_address = $1 FOR UPDATE`, nodeAddr.Bytes()).
+			Scan(&curStatus, &opBytes)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, &RevertError{Reason: ErrNodeNotFound}
 		}
@@ -1765,7 +1769,8 @@ func (s *Store) execWriteMethodTx(
 		newURL := vals[1].(string)
 		var opBytes []byte
 		var curURL string
-		err := tx.QueryRow(ctx, `SELECT operator, url FROM nodes WHERE node_address = $1 FOR UPDATE`, nodeAddr.Bytes()).Scan(&opBytes, &curURL)
+		err := tx.QueryRow(ctx, `SELECT operator, url FROM nodes WHERE node_address = $1 FOR UPDATE`, nodeAddr.Bytes()).
+			Scan(&opBytes, &curURL)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, &RevertError{Reason: ErrNodeNotFound}
 		}
@@ -1791,7 +1796,8 @@ func (s *Store) execWriteMethodTx(
 		nodeAddr := vals[0].(common.Address)
 		var curStatus int16
 		var opBytes []byte
-		err := tx.QueryRow(ctx, `SELECT status, operator FROM nodes WHERE node_address = $1 FOR UPDATE`, nodeAddr.Bytes()).Scan(&curStatus, &opBytes)
+		err := tx.QueryRow(ctx, `SELECT status, operator FROM nodes WHERE node_address = $1 FOR UPDATE`, nodeAddr.Bytes()).
+			Scan(&curStatus, &opBytes)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, &RevertError{Reason: ErrNodeNotFound}
 		}
@@ -1832,7 +1838,11 @@ func (s *Store) execWriteMethodTx(
 			return nil, &RevertError{Reason: ErrBadAuth}
 		}
 		opAddr := vals[0].(common.Address)
-		tag, err := tx.Exec(ctx, `INSERT INTO operators (operator_address) VALUES ($1) ON CONFLICT DO NOTHING`, opAddr.Bytes())
+		tag, err := tx.Exec(
+			ctx,
+			`INSERT INTO operators (operator_address) VALUES ($1) ON CONFLICT DO NOTHING`,
+			opAddr.Bytes(),
+		)
 		if err != nil {
 			return nil, err
 		}
@@ -1867,7 +1877,11 @@ func (s *Store) execWriteMethodTx(
 			return nil, &RevertError{Reason: ErrBadAuth}
 		}
 		mgr := vals[0].(common.Address)
-		tag, err := tx.Exec(ctx, `INSERT INTO config_managers (manager_address) VALUES ($1) ON CONFLICT DO NOTHING`, mgr.Bytes())
+		tag, err := tx.Exec(
+			ctx,
+			`INSERT INTO config_managers (manager_address) VALUES ($1) ON CONFLICT DO NOTHING`,
+			mgr.Bytes(),
+		)
 		if err != nil {
 			return nil, err
 		}
@@ -1939,7 +1953,12 @@ func (s *Store) execWriteMethodTx(
 		}
 		key := vals[0].([32]byte)
 		cfgBlock := vals[1].(uint64)
-		tag, err := tx.Exec(ctx, `DELETE FROM config_settings WHERE key = $1 AND block_number = $2`, key[:], int64(cfgBlock))
+		tag, err := tx.Exec(
+			ctx,
+			`DELETE FROM config_settings WHERE key = $1 AND block_number = $2`,
+			key[:],
+			int64(cfgBlock),
+		)
 		if err != nil {
 			return nil, err
 		}

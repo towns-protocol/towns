@@ -74,7 +74,10 @@ type Server struct {
 	abis    *ContractABIs
 	log     *zap.SugaredLogger
 	metrics *Metrics
+	*readCache
+}
 
+type readCache struct {
 	cacheMu           sync.RWMutex
 	cacheTTL          time.Duration
 	cachedMeta        *ChainMeta
@@ -88,11 +91,11 @@ func NewServer(store *Store, abis *ContractABIs, log *zap.SugaredLogger, metrics
 		log = zap.NewNop().Sugar()
 	}
 	return &Server{
-		store:    store,
-		abis:     abis,
-		log:      log,
-		metrics:  metrics,
-		cacheTTL: defaultReadCacheTTL,
+		store:     store,
+		abis:      abis,
+		log:       log,
+		metrics:   metrics,
+		readCache: &readCache{cacheTTL: defaultReadCacheTTL},
 	}
 }
 
@@ -228,6 +231,14 @@ func (s *Server) InternalHandler(promReg prometheus.Gatherer) http.Handler {
 	return mux
 }
 
+// PublicHandlerWithStore isolates database connections while retaining
+// immediate cache invalidation on writes handled by this process.
+func (s *Server) PublicHandlerWithStore(reads *Store) http.Handler {
+	public := *s
+	public.store = reads
+	return public.PublicHandler()
+}
+
 // PublicHandler serves strictly read-only JSON-RPC + minimal /health + /livez for external clients
 // (mainnet.rpc.towns.com and mainnet.rpc.river.build).
 func (s *Server) PublicHandler() http.Handler {
@@ -305,14 +316,28 @@ func (s *Server) makeRPCHandler(readOnly bool, listener string) http.HandlerFunc
 		}
 		trimmed := bytes.TrimSpace(body)
 		if len(trimmed) == 0 {
-			writeJSON(w, rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32700, Message: "empty request"}})
+			writeJSON(
+				w,
+				rpcResponse{
+					JSONRPC: "2.0",
+					ID:      json.RawMessage("null"),
+					Error:   &rpcError{Code: -32700, Message: "empty request"},
+				},
+			)
 			return
 		}
 
 		if trimmed[0] == '[' {
 			var reqs []rpcRequest
 			if err := json.Unmarshal(trimmed, &reqs); err != nil {
-				writeJSON(w, rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32700, Message: "parse error"}})
+				writeJSON(
+					w,
+					rpcResponse{
+						JSONRPC: "2.0",
+						ID:      json.RawMessage("null"),
+						Error:   &rpcError{Code: -32700, Message: "parse error"},
+					},
+				)
 				return
 			}
 			maxBatch := maxInternalBatchSize
@@ -320,7 +345,14 @@ func (s *Server) makeRPCHandler(readOnly bool, listener string) http.HandlerFunc
 				maxBatch = maxPublicBatchSize
 			}
 			if len(reqs) == 0 || len(reqs) > maxBatch {
-				writeJSON(w, rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: fmt.Sprintf("invalid batch size (max %d)", maxBatch)}})
+				writeJSON(
+					w,
+					rpcResponse{
+						JSONRPC: "2.0",
+						ID:      json.RawMessage("null"),
+						Error:   &rpcError{Code: -32600, Message: fmt.Sprintf("invalid batch size (max %d)", maxBatch)},
+					},
+				)
 				return
 			}
 			resps := make([]rpcResponse, len(reqs))
@@ -333,7 +365,14 @@ func (s *Server) makeRPCHandler(readOnly bool, listener string) http.HandlerFunc
 
 		var req rpcRequest
 		if err := json.Unmarshal(trimmed, &req); err != nil {
-			writeJSON(w, rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32700, Message: "parse error"}})
+			writeJSON(
+				w,
+				rpcResponse{
+					JSONRPC: "2.0",
+					ID:      json.RawMessage("null"),
+					Error:   &rpcError{Code: -32700, Message: "parse error"},
+				},
+			)
 			return
 		}
 		resp := s.dispatchOne(r.Context(), req, readOnly, listener)
@@ -359,8 +398,29 @@ func (s *Server) dispatchOne(ctx context.Context, req rpcRequest, readOnly bool,
 		status = fmt.Sprintf("err_%d", rpcErr.Code)
 	}
 	if s.metrics != nil {
-		s.metrics.RequestsTotal.WithLabelValues(listener, req.Method, status).Inc()
-		s.metrics.RequestDuration.WithLabelValues(listener, req.Method).Observe(time.Since(start).Seconds())
+		method := req.Method
+		switch method {
+		case "eth_chainId",
+			"net_version",
+			"web3_clientVersion",
+			"eth_blockNumber",
+			"eth_getBlockByNumber",
+			"eth_getBalance",
+			"eth_getCode",
+			"eth_getTransactionCount",
+			"eth_gasPrice",
+			"eth_maxPriorityFeePerGas",
+			"eth_feeHistory",
+			"eth_estimateGas",
+			"eth_getTransactionReceipt",
+			"eth_getLogs",
+			"eth_call",
+			"eth_sendRawTransaction":
+		default:
+			method = "unknown"
+		}
+		s.metrics.RequestsTotal.WithLabelValues(listener, method, status).Inc()
+		s.metrics.RequestDuration.WithLabelValues(listener, method).Observe(time.Since(start).Seconds())
 	}
 	return rpcResponse{
 		JSONRPC: "2.0",
@@ -370,12 +430,12 @@ func (s *Server) dispatchOne(ctx context.Context, req rpcRequest, readOnly bool,
 	}
 }
 
-func (s *Server) handleMethod(ctx context.Context, method string, rawParams json.RawMessage, readOnly bool) (any, *rpcError) {
-	meta, err := s.getMetaCached(ctx)
-	if err != nil {
-		return nil, &rpcError{Code: -32603, Message: "internal error: " + err.Error()}
-	}
-
+func (s *Server) handleMethod(
+	ctx context.Context,
+	method string,
+	rawParams json.RawMessage,
+	readOnly bool,
+) (any, *rpcError) {
 	if readOnly {
 		switch method {
 		case "eth_chainId", "net_version", "web3_clientVersion", "eth_call", "eth_blockNumber", "eth_getCode":
@@ -383,6 +443,11 @@ func (s *Server) handleMethod(ctx context.Context, method string, rawParams json
 		default:
 			return nil, &rpcError{Code: -32601, Message: "method not allowed on public read-only endpoint"}
 		}
+	}
+
+	meta, err := s.getMetaCached(ctx)
+	if err != nil {
+		return nil, &rpcError{Code: -32603, Message: "internal error: " + err.Error()}
 	}
 
 	switch method {
@@ -469,7 +534,8 @@ func (s *Server) handleMethod(ctx context.Context, method string, rawParams json
 		return "0x", nil
 
 	case "eth_getTransactionCount":
-		// Pending tag returns accepted open-block nonce; "latest" and numeric block tags resolve to current sealed head (R19, R25).
+		// Pending tag returns accepted open-block nonce; "latest" and numeric block tags resolve to current sealed head
+		// (R19, R25).
 		var params []json.RawMessage
 		if err := json.Unmarshal(rawParams, &params); err != nil || len(params) < 1 {
 			return nil, &rpcError{Code: -32602, Message: "invalid params"}
@@ -659,7 +725,12 @@ func (s *Server) handleGetLogs(ctx context.Context, rawParams json.RawMessage, c
 	return res, nil
 }
 
-func (s *Server) handleEthCall(ctx context.Context, rawParams json.RawMessage, meta *ChainMeta, readOnly bool) (any, *rpcError) {
+func (s *Server) handleEthCall(
+	ctx context.Context,
+	rawParams json.RawMessage,
+	meta *ChainMeta,
+	readOnly bool,
+) (any, *rpcError) {
 	var params []json.RawMessage
 	if err := json.Unmarshal(rawParams, &params); err != nil || len(params) < 1 {
 		return nil, &rpcError{Code: -32602, Message: "invalid eth_call params"}

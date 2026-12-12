@@ -38,7 +38,10 @@ func validateUpstreamRPC(rawURL string, allowPublic bool) error {
 	}
 	host := strings.ToLower(u.Hostname())
 	if !allowPublic && (host == "mainnet.rpc.towns.com" || host == "mainnet.rpc.river.build") {
-		return fmt.Errorf("refusing public hostname %q as --upstream-rpc (risk of self-loop after DNS cutover); use a direct Caldera URL or pass --allow-public-upstream", host)
+		return fmt.Errorf(
+			"refusing public hostname %q as --upstream-rpc (risk of self-loop after DNS cutover); use a direct Caldera URL or pass --allow-public-upstream",
+			host,
+		)
 	}
 	return nil
 }
@@ -68,8 +71,10 @@ func main() {
 	}
 	rootCmd.PersistentFlags().StringVar(&dbURL, "db-url", envOr("DATABASE_URL", ""), "Postgres connection URL")
 	rootCmd.PersistentFlags().Uint64Var(&chainID, "chain-id", defaultChainID, "EVM chain ID (550 for omega)")
-	rootCmd.PersistentFlags().StringVar(&registryAddr, "registry-address", envOr("RIVER_REGISTRY_ADDRESS", defaultRegistryAddr), "RiverRegistry contract address")
-	rootCmd.PersistentFlags().StringVar(&ownerAddr, "owner-address", envOr("RIVER_OWNER_ADDRESS", defaultOwnerAddr), "Owner address for initial bootstrap")
+	rootCmd.PersistentFlags().
+		StringVar(&registryAddr, "registry-address", envOr("RIVER_REGISTRY_ADDRESS", defaultRegistryAddr), "RiverRegistry contract address")
+	rootCmd.PersistentFlags().
+		StringVar(&ownerAddr, "owner-address", envOr("RIVER_OWNER_ADDRESS", defaultOwnerAddr), "Owner address for initial bootstrap")
 
 	// --- serve ---
 	var (
@@ -105,6 +110,18 @@ func main() {
 			metrics := registry_rpc.NewMetrics(promReg)
 			srv := registry_rpc.NewServer(store, abis, log, metrics)
 			srv.SetCacheTTL(cacheTTL)
+
+			// Bound public connections separately so slow readers cannot exhaust the write pool.
+			publicCfg := pool.Config()
+			publicCfg.MaxConns = min(publicCfg.MaxConns, 8)
+			publicCfg.MinConns = 0
+			publicCfg.ConnConfig.RuntimeParams["default_transaction_read_only"] = "on"
+			publicPool, err := pgxpool.NewWithConfig(ctx, publicCfg)
+			if err != nil {
+				return err
+			}
+			defer publicPool.Close()
+			publicHandler := srv.PublicHandlerWithStore(registry_rpc.NewStore(publicPool, abis))
 
 			// Background synthetic block sealer (advisory-locked across replicas; ticks every blockInterval)
 			if blockInterval > 0 {
@@ -158,7 +175,7 @@ func main() {
 			}
 			pubHTTP := &http.Server{
 				Addr:              publicAddr,
-				Handler:           srv.PublicHandler(),
+				Handler:           publicHandler,
 				ReadHeaderTimeout: 10 * time.Second,
 				WriteTimeout:      30 * time.Second,
 				IdleTimeout:       120 * time.Second,
@@ -192,12 +209,18 @@ func main() {
 			return nil
 		},
 	}
-	serveCmd.Flags().StringVar(&internalAddr, "internal-addr", envOr("INTERNAL_LISTEN_ADDR", ":8545"), "Internal R/W listen address")
-	serveCmd.Flags().StringVar(&publicAddr, "public-addr", envOr("PUBLIC_LISTEN_ADDR", ":8546"), "Public R/O listen address")
-	serveCmd.Flags().DurationVar(&blockInterval, "block-interval", 2*time.Second, "Synthetic block tick interval when idle")
-	serveCmd.Flags().Uint64Var(&retentionBlocks, "retention-blocks", 302400, "Blocks of event_logs/receipts to retain (~7d at 2s)")
-	serveCmd.Flags().DurationVar(&cacheTTL, "cache-ttl", 2*time.Second, "Short in-process TTL cache duration for meta and public getAllNodes reads (0 disables)")
-	serveCmd.Flags().BoolVar(&initWriteMode, "init-write-enabled", false, "Initial write_enabled if bootstrapping an empty DB")
+	serveCmd.Flags().
+		StringVar(&internalAddr, "internal-addr", envOr("INTERNAL_LISTEN_ADDR", ":8545"), "Internal R/W listen address")
+	serveCmd.Flags().
+		StringVar(&publicAddr, "public-addr", envOr("PUBLIC_LISTEN_ADDR", ":8546"), "Public R/O listen address")
+	serveCmd.Flags().
+		DurationVar(&blockInterval, "block-interval", 2*time.Second, "Synthetic block tick interval when idle")
+	serveCmd.Flags().
+		Uint64Var(&retentionBlocks, "retention-blocks", 302400, "Blocks of event_logs/receipts to retain (~7d at 2s)")
+	serveCmd.Flags().
+		DurationVar(&cacheTTL, "cache-ttl", 2*time.Second, "Short in-process TTL cache duration for meta and public getAllNodes reads (0 disables)")
+	serveCmd.Flags().
+		BoolVar(&initWriteMode, "init-write-enabled", false, "Initial write_enabled if bootstrapping an empty DB")
 	serveCmd.Flags().Uint64Var(&initBlockNum, "init-block-num", 1, "Initial block number if bootstrapping an empty DB")
 
 	// --- export ---
@@ -254,15 +277,21 @@ func main() {
 			return nil
 		},
 	}
-	exportCmd.Flags().StringVar(&upstreamRPC, "upstream-rpc", envOr("UPSTREAM_RIVER_RPC_URL", ""), "Direct upstream Caldera River Chain RPC URL (required)")
-	exportCmd.Flags().BoolVar(&allowPublicUpstream, "allow-public-upstream", false, "Allow mainnet.rpc.towns.com/mainnet.rpc.river.build as upstream (only safe before DNS cutover)")
+	exportCmd.Flags().
+		StringVar(&upstreamRPC, "upstream-rpc", envOr("UPSTREAM_RIVER_RPC_URL", ""), "Direct upstream Caldera River Chain RPC URL (required)")
+	exportCmd.Flags().
+		BoolVar(&allowPublicUpstream, "allow-public-upstream", false, "Allow mainnet.rpc.towns.com/mainnet.rpc.river.build as upstream (only safe before DNS cutover)")
 	exportCmd.Flags().Int64Var(&pageSize, "page-size", 500, "Streams per getPaginatedStreams page")
 	exportCmd.Flags().IntVar(&workers, "workers", 16, "Concurrent page readers")
 	exportCmd.Flags().Int64Var(&maxStreams, "max-streams", 0, "Optional limit on streams exported (0 = all)")
-	exportCmd.Flags().StringVar(&configManagers, "config-managers", "", "Comma-separated extra addresses to check with isConfigurationManager")
-	exportCmd.Flags().BoolVar(&exportPinned, "pinned", false, "Pin reads to start block (requires archive node); default false reads latest capped at totalStreams")
-	exportCmd.Flags().BoolVar(&exportForce, "force", false, "Allow truncating an authoritative DB where write_enabled=true")
-	exportCmd.Flags().BoolVar(&fetchAllGenesisHashes, "fetch-all-genesis-hashes", false, "Also fetch genesis_miniblock_hash for mb>0 streams (slower; default stores 0x0 for mb>0)")
+	exportCmd.Flags().
+		StringVar(&configManagers, "config-managers", "", "Comma-separated extra addresses to check with isConfigurationManager")
+	exportCmd.Flags().
+		BoolVar(&exportPinned, "pinned", false, "Pin reads to start block (requires archive node); default false reads latest capped at totalStreams")
+	exportCmd.Flags().
+		BoolVar(&exportForce, "force", false, "Allow truncating an authoritative DB where write_enabled=true")
+	exportCmd.Flags().
+		BoolVar(&fetchAllGenesisHashes, "fetch-all-genesis-hashes", false, "Also fetch genesis_miniblock_hash for mb>0 streams (slower; default stores 0x0 for mb>0)")
 
 	// --- follow ---
 	var (
@@ -284,7 +313,15 @@ func main() {
 				return err
 			}
 			defer pool.Close()
-			blk, err := registry_rpc.FollowLogs(ctx, store, abis, followUpstreamRPC, common.HexToAddress(registryAddr), followOnce, log)
+			blk, err := registry_rpc.FollowLogs(
+				ctx,
+				store,
+				abis,
+				followUpstreamRPC,
+				common.HexToAddress(registryAddr),
+				followOnce,
+				log,
+			)
 			if err != nil {
 				return err
 			}
@@ -292,8 +329,10 @@ func main() {
 			return nil
 		},
 	}
-	followCmd.Flags().StringVar(&followUpstreamRPC, "upstream-rpc", envOr("UPSTREAM_RIVER_RPC_URL", ""), "Direct upstream Caldera River Chain RPC URL (required)")
-	followCmd.Flags().BoolVar(&followAllowPublic, "allow-public-upstream", false, "Allow mainnet.rpc.towns.com/mainnet.rpc.river.build as upstream (only safe before DNS cutover)")
+	followCmd.Flags().
+		StringVar(&followUpstreamRPC, "upstream-rpc", envOr("UPSTREAM_RIVER_RPC_URL", ""), "Direct upstream Caldera River Chain RPC URL (required)")
+	followCmd.Flags().
+		BoolVar(&followAllowPublic, "allow-public-upstream", false, "Allow mainnet.rpc.towns.com/mainnet.rpc.river.build as upstream (only safe before DNS cutover)")
 	followCmd.Flags().BoolVar(&followOnce, "once", true, "Exit after catching up to head")
 
 	// --- verify ---
@@ -325,10 +364,13 @@ func main() {
 			}, log)
 		},
 	}
-	verifyCmd.Flags().StringVar(&verifyUpstreamRPC, "upstream-rpc", envOr("UPSTREAM_RIVER_RPC_URL", ""), "Direct upstream Caldera River Chain RPC URL (required)")
-	verifyCmd.Flags().BoolVar(&verifyAllowPublic, "allow-public-upstream", false, "Allow mainnet.rpc.towns.com/mainnet.rpc.river.build as upstream (only safe before DNS cutover)")
+	verifyCmd.Flags().
+		StringVar(&verifyUpstreamRPC, "upstream-rpc", envOr("UPSTREAM_RIVER_RPC_URL", ""), "Direct upstream Caldera River Chain RPC URL (required)")
+	verifyCmd.Flags().
+		BoolVar(&verifyAllowPublic, "allow-public-upstream", false, "Allow mainnet.rpc.towns.com/mainnet.rpc.river.build as upstream (only safe before DNS cutover)")
 	verifyCmd.Flags().IntVar(&sampleSize, "sample-size", 100, "Random streams to cross-check against upstream chain")
-	verifyCmd.Flags().BoolVar(&verifyPinned, "pinned", false, "Pin upstream reads to LastSyncedBlock (requires archive node); default false reads latest")
+	verifyCmd.Flags().
+		BoolVar(&verifyPinned, "pinned", false, "Pin upstream reads to LastSyncedBlock (requires archive node); default false reads latest")
 
 	// --- promote ---
 	var blockOffset uint64
@@ -359,7 +401,10 @@ func main() {
 	}
 }
 
-func openStore(ctx context.Context, dbURL string) (*registry_rpc.Store, *registry_rpc.ContractABIs, *pgxpool.Pool, error) {
+func openStore(
+	ctx context.Context,
+	dbURL string,
+) (*registry_rpc.Store, *registry_rpc.ContractABIs, *pgxpool.Pool, error) {
 	if dbURL == "" {
 		return nil, nil, nil, errors.New("missing --db-url or DATABASE_URL")
 	}

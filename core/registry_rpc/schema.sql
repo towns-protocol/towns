@@ -10,6 +10,9 @@ CREATE TABLE IF NOT EXISTS chain_meta (
     last_synced_block BIGINT NOT NULL DEFAULT 0
 );
 
+-- Existing databases must complete a fresh export before promotion.
+ALTER TABLE chain_meta ADD COLUMN IF NOT EXISTS export_completed BOOLEAN NOT NULL DEFAULT FALSE;
+
 -- Contains ONLY sealed blocks. Writes target the open block (MAX(block_num) + 1)
 -- until the 2s block ticker seals it by inserting a row here.
 CREATE TABLE IF NOT EXISTS blocks (
@@ -91,15 +94,42 @@ CREATE INDEX IF NOT EXISTS idx_stream_nodes_covering
     ON stream_nodes (node_address, idx)
     INCLUDE (stream_id, created_block, removed_block);
 
--- Stores previous node list on PlacementUpdated blocks so streamplacement's
--- GetStreamOnBlock(streamId, log.BlockNumber - 1) diff works identically.
-CREATE TABLE IF NOT EXISTS stream_placement_history (
+-- One pre-image per changed stream and block, shared by replay and local writes.
+-- Subsequent updates in the same open block must not overwrite that pre-image.
+CREATE TABLE IF NOT EXISTS stream_history (
     stream_id BYTEA NOT NULL,
     block_num BIGINT NOT NULL,
-    prev_nodes BYTEA[] NOT NULL,
-    prev_reserved0 BIGINT NOT NULL,
+    previous streams NOT NULL,
     PRIMARY KEY (stream_id, block_num)
 );
+CREATE INDEX IF NOT EXISTS idx_stream_history_block ON stream_history (block_num);
+
+CREATE OR REPLACE FUNCTION save_stream_version() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    INSERT INTO stream_history VALUES (OLD.stream_id, NEW.updated_block, OLD);
+    RETURN NEW;
+END;
+$$;
+CREATE OR REPLACE TRIGGER version_stream BEFORE UPDATE OF updated_block ON streams
+    FOR EACH ROW WHEN (OLD.updated_block < NEW.updated_block)
+    EXECUTE FUNCTION save_stream_version();
+
+-- Called only on the uncommon path where the live row is newer than the read.
+-- Fail closed if a reader outlives retention.
+CREATE OR REPLACE FUNCTION prior_stream(sid BYTEA, at_block BIGINT) RETURNS streams
+LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    result streams;
+BEGIN
+    SELECT (previous).* INTO STRICT result FROM stream_history
+    WHERE stream_id = sid AND block_num > at_block
+    ORDER BY block_num LIMIT 1;
+    IF result.updated_block > at_block THEN
+        RAISE EXCEPTION 'stream history expired';
+    END IF;
+    RETURN result;
+END;
+$$;
 
 CREATE TABLE IF NOT EXISTS event_logs (
     block_num BIGINT NOT NULL,

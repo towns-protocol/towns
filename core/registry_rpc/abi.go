@@ -46,11 +46,6 @@ var (
 	errorStringSelector = crypto.Keccak256([]byte("Error(string)"))[:4]
 	stringArg           = abi.Arguments{{Type: mustABIType("string", "")}}
 	bytes32Arg          = mustABIType("bytes32", "")
-	uint8Arg            = mustABIType("uint8", "")
-	uint64Arg           = mustABIType("uint64", "")
-	boolArg             = mustABIType("bool", "")
-	bytesArg            = mustABIType("bytes", "")
-	addressArg          = mustABIType("address", "")
 
 	streamABIType = mustTupleABIType([]abi.ArgumentMarshaling{
 		{Name: "lastMiniblockHash", Type: "bytes32"},
@@ -77,7 +72,9 @@ var (
 		{Type: setMiniblockSliceABIType},
 	}
 
-	ownableABI = mustParseABI(`[{"type":"function","name":"owner","inputs":[],"outputs":[{"name":"","type":"address"}],"stateMutability":"view"}]`)
+	ownableABI = mustParseABI(
+		`[{"type":"function","name":"owner","inputs":[],"outputs":[{"name":"","type":"address"}],"stateMutability":"view"}]`,
+	)
 )
 
 func mustABIType(t, internal string) abi.Type {
@@ -250,8 +247,6 @@ type EventLog struct {
 	Data    []byte
 }
 
-func hashPtr(h common.Hash) *common.Hash { return &h }
-
 func addressTopic(addr common.Address) *common.Hash {
 	h := common.BytesToHash(addr.Bytes())
 	return &h
@@ -420,7 +415,11 @@ func (c *ContractABIs) MakeConfigurationChangedLog(
 	}, nil
 }
 
-func (c *ContractABIs) MakeConfigManagerLog(contractAddr common.Address, topic common.Hash, manager common.Address) EventLog {
+func (c *ContractABIs) MakeConfigManagerLog(
+	contractAddr common.Address,
+	topic common.Hash,
+	manager common.Address,
+) EventLog {
 	return EventLog{
 		Address: contractAddr,
 		Topic0:  topic,

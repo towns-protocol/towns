@@ -53,7 +53,7 @@ func openTestStore(t *testing.T) (*Store, *ContractABIs, *pgxpool.Pool) {
 	store := NewStore(pool, abis)
 	require.NoError(t, store.InitSchema(ctx))
 	_, err = pool.Exec(ctx, `
-		TRUNCATE TABLE stream_nodes, stream_placement_history, streams, nodes, operators, config_managers, config_settings, event_logs, tx_receipts, nonces, blocks, chain_meta
+		TRUNCATE TABLE stream_nodes, stream_history, streams, nodes, operators, config_managers, config_settings, event_logs, tx_receipts, nonces, blocks, chain_meta
 	`)
 	require.NoError(t, err)
 	return store, abis, pool
@@ -143,7 +143,7 @@ func TestRegistryRPC_EndToEnd(t *testing.T) {
 	intServer := httptest.NewServer(srv.InternalHandler(promReg))
 	defer intServer.Close()
 
-	pubServer := httptest.NewServer(srv.PublicHandler())
+	pubServer := httptest.NewServer(srv.PublicHandlerWithStore(NewStore(store.Pool(), abis)))
 	defer pubServer.Close()
 
 	intClient, err := ethclient.DialContext(ctx, intServer.URL)
@@ -213,11 +213,21 @@ func TestRegistryRPC_EndToEnd(t *testing.T) {
 	require.Equal(t, uint(1), rec2.TransactionIndex)
 
 	// Register 2 nodes
-	data, err := abis.NodeABI.Pack("registerNode", node1Addr, "https://river1.nodes.omega.towns.com", river.NodeStatus_Operational)
+	data, err := abis.NodeABI.Pack(
+		"registerNode",
+		node1Addr,
+		"https://river1.nodes.omega.towns.com",
+		river.NodeStatus_Operational,
+	)
 	require.NoError(t, err)
 	sendAndSealTx(t, ctx, store, intClient, chainID, opKey, regAddr, data)
 
-	data, err = abis.NodeABI.Pack("registerNode", node2Addr, "https://river2.nodes.omega.towns.com", river.NodeStatus_Operational)
+	data, err = abis.NodeABI.Pack(
+		"registerNode",
+		node2Addr,
+		"https://river2.nodes.omega.towns.com",
+		river.NodeStatus_Operational,
+	)
 	require.NoError(t, err)
 	sendAndSealTx(t, ctx, store, intClient, chainID, opKey, regAddr, data)
 
@@ -296,7 +306,31 @@ func TestRegistryRPC_EndToEnd(t *testing.T) {
 		},
 	}
 	data = river.StreamRegistry.PackSetStreamLastMiniblockBatch(batch)
-	recBatch := sendAndSealTx(t, ctx, store, intClient, chainID, node1Key, regAddr, data)
+	// A committed write in the open block must remain invisible until sealing.
+	batchHash := submitSignedTx(t, ctx, intClient, chainID, node1Key, regAddr, data)
+	checkOld := func(latest bool) {
+		st, _, gen, err := store.GetStreamWithGenesis(ctx, sid1, snapBlockBeforeRemove, latest)
+		require.NoError(t, err)
+		require.Equal(t, *st1, st)
+		require.Equal(t, genBytes1, gen)
+		list, _, err := store.GetPaginatedStreams(ctx, 0, 2, snapBlockBeforeRemove, latest)
+		require.NoError(t, err)
+		require.Len(t, list, 2)
+		require.Equal(t, *st1, list[0].Stream)
+		page, err := store.GetPaginatedStreamsOnNode(ctx, node1Addr, 0, 2, snapBlockBeforeRemove, latest)
+		require.NoError(t, err)
+		require.Len(t, page, 2)
+		require.Equal(t, *st1, page[0].Stream)
+	}
+	checkOld(true)
+	_, err = store.GetStream(ctx, sid1, snapBlockBeforeRemove+1, false)
+	require.ErrorContains(t, err, "not sealed")
+	sealed, _, err = store.SealNextBlock(ctx, 0)
+	require.NoError(t, err)
+	require.True(t, sealed)
+	recBatch, err := intClient.TransactionReceipt(ctx, batchHash)
+	require.NoError(t, err)
+	checkOld(false)
 	require.Len(t, recBatch.Logs, 2)
 
 	failedEv, err := river.StreamRegistry.UnpackStreamLastMiniblockUpdateFailedEvent(recBatch.Logs[0])
@@ -329,6 +363,7 @@ func TestRegistryRPC_EndToEnd(t *testing.T) {
 	})
 	recPlace := sendAndSealTx(t, ctx, store, intClient, chainID, ownerKey, regAddr, data)
 	placeBlock := recPlace.BlockNumber.Uint64()
+	checkOld(false)
 
 	// Historical GetStreamOnBlock(sid1, placeBlock-1) returns OLD node [node1Addr]
 	oldSt, err := streamRegInt.GetStreamOnBlock(ctx, sid1, blockchain.BlockNumber(placeBlock-1))
@@ -340,7 +375,13 @@ func TestRegistryRPC_EndToEnd(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int64(2), histCount)
 
-	histPage, err := streamRegInt.GetPaginatedStreamsOnNode(ctx, blockchain.BlockNumber(snapBlockBeforeRemove), node1Addr, 0, 10)
+	histPage, err := streamRegInt.GetPaginatedStreamsOnNode(
+		ctx,
+		blockchain.BlockNumber(snapBlockBeforeRemove),
+		node1Addr,
+		0,
+		10,
+	)
 	require.NoError(t, err)
 	require.Len(t, histPage, 2)
 	require.Equal(t, sid1, histPage[0].Id)
@@ -496,7 +537,13 @@ func TestRegistryRPC_RealRiverNodeClients(t *testing.T) {
 	sid1[0] = 0xa1
 	sid1[1] = 0x11
 	genHash := crypto.Keccak256Hash([]byte("real-gen-1"))
-	err = regContract.AllocateStream(ctx, sid1, []common.Address{nodeWallet.Address}, genHash, []byte("genesis-payload"))
+	err = regContract.AllocateStream(
+		ctx,
+		sid1,
+		[]common.Address{nodeWallet.Address},
+		genHash,
+		[]byte("genesis-payload"),
+	)
 	require.NoError(t, err)
 
 	// 5. Real AddStream (sealed media stream) via real TxPool
@@ -730,7 +777,8 @@ func TestTombstonedPaginationStability(t *testing.T) {
 // - Public batch size cap (>20 rejected on public, accepted on internal)
 // - Public /health redacts internal metadata (writeEnabled)
 // - Public TTL cache serves getAllNodes and invalidates on write
-// - Admin validation reverts match Solidity (updateNodeUrl unchanged, setConfiguration empty/maxBlock, removeConfigurationManager zero)
+// - Admin validation reverts match Solidity (updateNodeUrl unchanged, setConfiguration empty/maxBlock,
+// removeConfigurationManager zero)
 // - Duplicate stream ALREADY_EXISTS revert through TransactionPool does not advance nonce
 func TestPublicHardeningAndAdminValidation(t *testing.T) {
 	ctx := context.Background()
@@ -888,9 +936,14 @@ func TestPublicHardeningAndAdminValidation(t *testing.T) {
 		}
 	}()
 
-	regContract, err := registries.NewRiverRegistryContract(ctx, bc, &config.ContractConfig{Address: regAddr}, &config.RiverRegistryConfig{
-		PageSize: 100,
-	})
+	regContract, err := registries.NewRiverRegistryContract(
+		ctx,
+		bc,
+		&config.ContractConfig{Address: regAddr},
+		&config.RiverRegistryConfig{
+			PageSize: 100,
+		},
+	)
 	require.NoError(t, err)
 
 	var dupID shared.StreamId
@@ -927,10 +980,16 @@ func TestFollowLogs_MissingTrieNodeFallback(t *testing.T) {
 	require.NoError(t, err)
 	defer srcPool.Close()
 
-	_, err = srcPool.Exec(ctx, `DROP SCHEMA IF EXISTS test_src CASCADE; DROP SCHEMA IF EXISTS test_dst CASCADE; CREATE SCHEMA test_src; CREATE SCHEMA test_dst;`)
+	_, err = srcPool.Exec(
+		ctx,
+		`DROP SCHEMA IF EXISTS test_src CASCADE; DROP SCHEMA IF EXISTS test_dst CASCADE; CREATE SCHEMA test_src; CREATE SCHEMA test_dst;`,
+	)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, _ = srcPool.Exec(context.Background(), `DROP SCHEMA IF EXISTS test_src CASCADE; DROP SCHEMA IF EXISTS test_dst CASCADE;`)
+		_, _ = srcPool.Exec(
+			context.Background(),
+			`DROP SCHEMA IF EXISTS test_src CASCADE; DROP SCHEMA IF EXISTS test_dst CASCADE;`,
+		)
 	})
 
 	openSchema := func(schema string) *pgxpool.Pool {
@@ -1053,16 +1112,61 @@ func TestFollowLogs_MissingTrieNodeFallback(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), gotB.LastMiniblockNum)
 	require.Equal(t, mb1B, common.Hash(gotB.LastMiniblockHash))
-	require.Equal(t, genB, common.Hash(gotGenHashB), "follower must preserve true genesis_miniblock_hash even after mb advances past 0")
+	require.Equal(
+		t,
+		genB,
+		common.Hash(gotGenHashB),
+		"follower must preserve true genesis_miniblock_hash even after mb advances past 0",
+	)
 	require.Empty(t, genBytesB)
 
-	// Strengthened VerifyParity (including raw eth_call ABI byte-diff & NOT_FOUND revert) must pass against pruning proxy.
+	// Strengthened VerifyParity (including raw eth_call ABI byte-diff & NOT_FOUND revert) must pass against pruning
+	// proxy.
 	require.NoError(t, VerifyParity(ctx, dstStore, abis, VerifyOptions{
 		RPCURL:       pruningProxy.URL,
 		RegistryAddr: regAddr,
 		SampleSize:   10,
 		Pinned:       false,
 	}, nil))
+	// A failed replacement must restore even the old head and reverse indexes.
+	_, err = dstStore.pool.Exec(ctx, "ALTER TABLE streams ADD CONSTRAINT simulate_failure CHECK (idx < 0) NOT VALID")
+	require.NoError(t, err)
+	options := ExportOptions{RPCURL: srcHTTP.URL, RegistryAddr: regAddr, Pinned: true}
+	_, err = ExportSnapshot(ctx, dstStore, abis, options, nil)
+	require.ErrorContains(t, err, "simulate_failure")
+	count, err := dstStore.GetStreamCountOnNode(ctx, nodeAddr, 0, true)
+	require.NoError(t, err)
+	require.Equal(t, uint64(2), count)
+	_, err = dstStore.pool.Exec(ctx, "ALTER TABLE streams DROP CONSTRAINT simulate_failure")
+	require.NoError(t, err)
+	options.MaxStreams = 1
+	_, err = ExportSnapshot(ctx, dstStore, abis, options, nil)
+	require.NoError(t, err)
+	_, err = dstStore.PromoteAuthoritative(ctx, 1000)
+	require.ErrorContains(t, err, "incomplete")
+	options.MaxStreams = 0
+	_, err = ExportSnapshot(ctx, dstStore, abis, options, nil)
+	require.NoError(t, err)
+	first, err := dstStore.PromoteAuthoritative(ctx, 1000)
+	require.NoError(t, err)
+	second, err := dstStore.PromoteAuthoritative(ctx, 1000)
+	require.NoError(t, err)
+	require.Equal(t, first, second)
+}
+
+func TestUnknownMethodsShareMetricLabel(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	s := NewServer(nil, nil, nil, NewMetrics(reg))
+	for i := range 100 {
+		resp := s.dispatchOne(context.Background(), rpcRequest{Method: big.NewInt(int64(i)).String()}, true, "public")
+		require.Equal(t, -32601, resp.Error.Code)
+	}
+	families, err := reg.Gather()
+	require.NoError(t, err)
+	require.Len(t, families, 3)
+	for _, family := range families {
+		require.Len(t, family.Metric, 1)
+	}
 }
 
 func mustReadAll(t *testing.T, resp *http.Response) []byte {
@@ -1071,4 +1175,50 @@ func mustReadAll(t *testing.T, resp *http.Response) []byte {
 	_, err := buf.ReadFrom(resp.Body)
 	require.NoError(t, err)
 	return buf.Bytes()
+}
+
+// Readers crossing a block boundary must observe the entire old row followed by
+// the entire new row, even when there are multiple updates in one open block.
+func TestConcurrentStreamSnapshots(t *testing.T) {
+	ctx := context.Background()
+	store, _, pool := openTestStore(t)
+	require.NoError(t, store.EnsureMeta(ctx, 550, common.Address{1}, common.Address{2}, 100, true))
+	id := [32]byte{0x20, 1}
+	_, err := pool.Exec(
+		ctx,
+		`INSERT INTO streams VALUES (0, $1, $1, 0, 1, 0, ARRAY[$2::bytea], $1, $2, 100, 100)`,
+		id[:],
+		[]byte{1},
+	)
+	require.NoError(t, err)
+	tx, err := pool.Begin(ctx)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback(ctx) }()
+	_, err = tx.Exec(ctx, `UPDATE streams SET last_miniblock_num=1, genesis_miniblock=NULL, updated_block=101;
+ UPDATE streams SET last_miniblock_num=2, flags=1, updated_block=101`)
+	require.NoError(t, err)
+	observed := make(chan error, 1)
+	go func() {
+		for range 50 {
+			st, _, gen, e := store.GetStreamWithGenesis(ctx, id, 100, false)
+			if e != nil {
+				observed <- e
+				return
+			}
+			if st.LastMiniblockNum != 0 || st.Flags != 0 || !bytes.Equal(gen, []byte{1}) {
+				observed <- ethereum.NotFound
+				return
+			}
+		}
+		observed <- nil
+	}()
+	require.NoError(t, tx.Commit(ctx))
+	_, _, err = store.SealNextBlock(ctx, 0)
+	require.NoError(t, err)
+	require.NoError(t, <-observed)
+	st, _, gen, err := store.GetStreamWithGenesis(ctx, id, 0, true)
+	require.NoError(t, err)
+	require.Equal(t, uint64(2), st.LastMiniblockNum)
+	require.Equal(t, uint64(1), st.Flags)
+	require.Empty(t, gen)
 }

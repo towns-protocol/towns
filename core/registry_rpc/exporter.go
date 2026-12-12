@@ -44,7 +44,13 @@ type ExportOptions struct {
 // ExportSnapshot exports RiverRegistry state from an existing River Chain RPC into Postgres,
 // using COPY for multi-million-stream throughput. Refuses to truncate an authoritative DB
 // (write_enabled=true) unless opts.Force is set.
-func ExportSnapshot(ctx context.Context, store *Store, abis *ContractABIs, opts ExportOptions, log *zap.SugaredLogger) (uint64, error) {
+func ExportSnapshot(
+	ctx context.Context,
+	store *Store,
+	abis *ContractABIs,
+	opts ExportOptions,
+	log *zap.SugaredLogger,
+) (uint64, error) {
 	if log == nil {
 		log = zap.NewNop().Sugar()
 	}
@@ -59,7 +65,9 @@ func ExportSnapshot(ctx context.Context, store *Store, abis *ContractABIs, opts 
 		return 0, err
 	}
 	if existing, err := store.GetMeta(ctx); err == nil && existing.WriteEnabled && !opts.Force {
-		return 0, fmt.Errorf("refusing to export/truncate authoritative database (write_enabled=true); pass --force to override")
+		return 0, fmt.Errorf(
+			"refusing to export/truncate authoritative database (write_enabled=true); pass --force to override",
+		)
 	}
 
 	client, err := ethclient.DialContext(ctx, opts.RPCURL)
@@ -91,7 +99,17 @@ func ExportSnapshot(ctx context.Context, store *Store, abis *ContractABIs, opts 
 		rpcBlockTag = "latest"
 	}
 
-	log.Infow("Starting RiverRegistry snapshot export", "chainId", chainID, "startBlock", headNum, "pinned", opts.Pinned, "registry", opts.RegistryAddr.Hex())
+	log.Infow(
+		"Starting RiverRegistry snapshot export",
+		"chainId",
+		chainID,
+		"startBlock",
+		headNum,
+		"pinned",
+		opts.Pinned,
+		"registry",
+		opts.RegistryAddr.Hex(),
+	)
 
 	nodeReg, err := river.NewNodeRegistryV1(opts.RegistryAddr, client)
 	if err != nil {
@@ -132,6 +150,9 @@ func ExportSnapshot(ctx context.Context, store *Store, abis *ContractABIs, opts 
 	}
 	totalStreams, err := streamReg.GetStreamCount(ctx, blockchain.BlockNumber(headNum))
 	if err != nil {
+		if opts.Pinned {
+			return 0, fmt.Errorf("pinned getStreamCount: %w", err)
+		}
 		// Fall back to latest if the upstream node doesn't retain startBlock state.
 		totalStreams, err = streamReg.GetStreamCount(ctx, 0)
 		if err != nil {
@@ -171,7 +192,10 @@ func ExportSnapshot(ctx context.Context, store *Store, abis *ContractABIs, opts 
 	seenCM := map[common.Address]bool{}
 	for addr := range nonceAddrs {
 		ok, err := cfgReg.IsConfigurationManager(callOpts, addr)
-		if err == nil && ok && !seenCM[addr] {
+		if err != nil {
+			return 0, fmt.Errorf("isConfigurationManager %s: %w", addr.Hex(), err)
+		}
+		if ok && !seenCM[addr] {
 			seenCM[addr] = true
 			cfgManagers = append(cfgManagers, addr)
 		}
@@ -196,15 +220,19 @@ func ExportSnapshot(ctx context.Context, store *Store, abis *ContractABIs, opts 
 	if err != nil {
 		return 0, err
 	}
-	defer tx.Rollback(ctx)
+	defer func() { _ = tx.Rollback(ctx) }()
 
 	var lockedWriteEnabled bool
-	if err := tx.QueryRow(ctx, `SELECT write_enabled FROM chain_meta WHERE id = 1 FOR UPDATE`).Scan(&lockedWriteEnabled); err == nil && lockedWriteEnabled && !opts.Force {
-		return 0, fmt.Errorf("refusing to export/truncate authoritative database (write_enabled=true); pass --force to override")
+	if err := tx.QueryRow(ctx, `SELECT write_enabled FROM chain_meta WHERE id = 1 FOR UPDATE`).Scan(&lockedWriteEnabled); err == nil &&
+		lockedWriteEnabled &&
+		!opts.Force {
+		return 0, fmt.Errorf(
+			"refusing to export/truncate authoritative database (write_enabled=true); pass --force to override",
+		)
 	}
 
 	if _, err := tx.Exec(ctx, `
-		TRUNCATE TABLE stream_nodes, stream_placement_history, streams, nodes, operators, config_managers, config_settings, event_logs, tx_receipts, nonces, blocks, chain_meta
+		TRUNCATE TABLE stream_nodes, stream_history, streams, nodes, operators, config_managers, config_settings, event_logs, tx_receipts, nonces, blocks, chain_meta
 	`); err != nil {
 		return 0, err
 	}
@@ -255,10 +283,8 @@ func ExportSnapshot(ctx context.Context, store *Store, abis *ContractABIs, opts 
 			return 0, err
 		}
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return 0, err
-	}
-
+	// Keep the reset and all writes in one transaction. A failed or
+	// interrupted COPY must leave the previous snapshot intact.
 	// 4. Parallel paginated export of all streams using COPY FROM into Postgres.
 	type pageResult struct {
 		start   int64
@@ -333,6 +359,9 @@ func ExportSnapshot(ctx context.Context, store *Store, abis *ContractABIs, opts 
 	lastLog := time.Now()
 
 	for pr := range results {
+		if int64(len(pr.streams)) != min(opts.PageSize, limitStreams-pr.start) {
+			return 0, fmt.Errorf("incomplete streams page at %d: received %d", pr.start, len(pr.streams))
+		}
 		rows := make([][]any, 0, len(pr.streams))
 		for i, st := range pr.streams {
 			idx := pr.start + int64(i)
@@ -354,7 +383,7 @@ func ExportSnapshot(ctx context.Context, store *Store, abis *ContractABIs, opts 
 			})
 		}
 		if len(rows) > 0 {
-			_, cerr := store.pool.CopyFrom(
+			_, cerr := tx.CopyFrom(
 				ctx,
 				pgx.Identifier{"streams"},
 				[]string{
@@ -388,9 +417,16 @@ func ExportSnapshot(ctx context.Context, store *Store, abis *ContractABIs, opts 
 	default:
 	}
 
-	// 5. Fetch genesis miniblock hash & bytes for mb == 0 streams (or all streams when FetchAllGenesisHashes=true) using JSON-RPC batching (100/batch).
+	// 5. Fetch genesis miniblock hash & bytes for mb == 0 streams (or all streams when FetchAllGenesisHashes=true)
+	// using JSON-RPC batching (100/batch).
 	if len(genesisFetchIDs) > 0 {
-		log.Infow("Fetching genesis miniblocks (batched)", "count", len(genesisFetchIDs), "fetchAllGenesisHashes", opts.FetchAllGenesisHashes)
+		log.Infow(
+			"Fetching genesis miniblocks (batched)",
+			"count",
+			len(genesisFetchIDs),
+			"fetchAllGenesisHashes",
+			opts.FetchAllGenesisHashes,
+		)
 		const genBatchSize = 100
 		regHex := opts.RegistryAddr.Hex()
 
@@ -401,6 +437,7 @@ func ExportSnapshot(ctx context.Context, store *Store, abis *ContractABIs, opts 
 		var gwg sync.WaitGroup
 		var gErr atomic.Value
 		var gDone atomic.Int64
+		var batchMu sync.Mutex // pgx transactions share a single connection
 		gStart := time.Now()
 
 		rpcCli := client.Client()
@@ -459,17 +496,23 @@ func ExportSnapshot(ctx context.Context, store *Store, abis *ContractABIs, opts 
 						}
 						pgBatch.Queue(
 							`UPDATE streams SET genesis_miniblock_hash = $1, genesis_miniblock = $2 WHERE stream_id = $3`,
-							unpacked.Arg1[:], unpacked.Arg2, sid[:],
+							unpacked.Arg1[:],
+							unpacked.Arg2,
+							sid[:],
 						)
 					}
-					br := store.pool.SendBatch(ctx, pgBatch)
+					batchMu.Lock()
+					br := tx.SendBatch(ctx, pgBatch)
 					for i := 0; i < pgBatch.Len(); i++ {
 						if _, eerr := br.Exec(); eerr != nil {
 							gErr.CompareAndSwap(nil, eerr)
 							break
 						}
 					}
-					_ = br.Close()
+					if closeErr := br.Close(); closeErr != nil {
+						gErr.CompareAndSwap(nil, closeErr)
+					}
+					batchMu.Unlock()
 
 					done := gDone.Add(int64(len(job.ids)))
 					if done%10000 < int64(len(job.ids)) {
@@ -496,7 +539,7 @@ func ExportSnapshot(ctx context.Context, store *Store, abis *ContractABIs, opts 
 
 	// 6. Build dense per-node reverse index stream_nodes in SQL.
 	log.Infow("Building dense stream_nodes reverse index")
-	if _, err := store.pool.Exec(ctx, `
+	if _, err := tx.Exec(ctx, `
 		INSERT INTO stream_nodes (node_address, idx, stream_id, created_block, removed_block)
 		SELECT
 			node_addr,
@@ -506,11 +549,21 @@ func ExportSnapshot(ctx context.Context, store *Store, abis *ContractABIs, opts 
 			NULL
 		FROM streams s
 		CROSS JOIN LATERAL unnest(s.nodes) AS node_addr
-		ON CONFLICT DO NOTHING
 	`); err != nil {
 		return 0, fmt.Errorf("build stream_nodes: %w", err)
 	}
 
+	if copied.Load() != limitStreams {
+		return 0, fmt.Errorf("exported %d of %d streams", copied.Load(), limitStreams)
+	}
+	if limitStreams == totalStreams {
+		if _, err := tx.Exec(ctx, `UPDATE chain_meta SET export_completed=TRUE WHERE id=1`); err != nil {
+			return 0, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, err
+	}
 	log.Infow("Snapshot export completed",
 		"block", headNum,
 		"streamsCopied", copied.Load(),
@@ -596,9 +649,14 @@ func FollowLogs(
 		}
 		// Lock chain_meta first (canonical lock order) and guard against concurrent promotion (R22).
 		var txWriteEnabled bool
-		if err := tx.QueryRow(ctx, `SELECT write_enabled FROM chain_meta WHERE id = 1 FOR UPDATE`).Scan(&txWriteEnabled); err != nil {
+		var cursor uint64
+		if err := tx.QueryRow(ctx, `SELECT write_enabled, last_synced_block FROM chain_meta WHERE id = 1 FOR UPDATE`).Scan(&txWriteEnabled, &cursor); err != nil {
 			_ = tx.Rollback(ctx)
 			return 0, err
+		}
+		if cursor != meta.LastSyncedBlock {
+			_ = tx.Rollback(ctx)
+			return 0, errors.New("upstream cursor changed during follow")
 		}
 		if txWriteEnabled {
 			_ = tx.Rollback(ctx)
@@ -658,19 +716,31 @@ func refreshNonces(ctx context.Context, store *Store, client *ethclient.Client, 
 	for _, op := range ops {
 		addrs[op] = struct{}{}
 	}
+	tx, err := store.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var enabled bool
+	if err := tx.QueryRow(ctx, `SELECT write_enabled FROM chain_meta WHERE id=1 FOR UPDATE`).Scan(&enabled); err != nil {
+		return err
+	}
+	if enabled {
+		return errors.New("cannot refresh nonces after promotion")
+	}
 	for addr := range addrs {
 		n, err := client.NonceAt(ctx, addr, nil)
 		if err != nil {
 			return fmt.Errorf("refresh nonce %s: %w", addr.Hex(), err)
 		}
-		if _, err := store.pool.Exec(ctx, `
+		if _, err := tx.Exec(ctx, `
 			INSERT INTO nonces (address, nonce) VALUES ($1, $2)
 			ON CONFLICT (address) DO UPDATE SET nonce = EXCLUDED.nonce
 		`, addr.Bytes(), int64(n)); err != nil {
 			return err
 		}
 	}
-	return nil
+	return tx.Commit(ctx)
 }
 
 func applyUpstreamLogTx(
@@ -716,7 +786,13 @@ func applyUpstreamLogTx(
 				if gerr != nil {
 					latestSt, lgh, lgmb, lerr := streamReg.GetStreamWithGenesis(ctx, sid, 0)
 					if lerr != nil {
-						return fmt.Errorf("getStreamWithGenesis %x (block=%d err=%v, latest err=%w)", sid, l.BlockNumber, gerr, lerr)
+						return fmt.Errorf(
+							"getStreamWithGenesis %x (block=%d err=%v, latest err=%w)",
+							sid,
+							l.BlockNumber,
+							gerr,
+							lerr,
+						)
 					}
 					genHash = lgh
 					if st.LastMiniblockNum == 0 && latestSt.LastMiniblockNum == 0 {
@@ -760,13 +836,6 @@ func applyUpstreamLogTx(
 				if slices.Equal(oldNodes, st.Nodes) && uint64(oldRes0) == st.Reserved0 {
 					continue
 				}
-				if _, err := tx.Exec(ctx, `
-					INSERT INTO stream_placement_history (stream_id, block_num, prev_nodes, prev_reserved0)
-					VALUES ($1, $2, $3, $4)
-					ON CONFLICT (stream_id, block_num) DO NOTHING
-				`, sid[:], int64(l.BlockNumber), oldNodesBytes, oldRes0); err != nil {
-					return err
-				}
 				for _, oldN := range oldNodes {
 					if err := removeStreamNodeTx(ctx, tx, oldN, sid, l.BlockNumber); err != nil {
 						return err
@@ -805,12 +874,18 @@ func applyUpstreamLogTx(
 			}
 		}
 
-	case abis.TopicNodeAdded, abis.TopicNodeStatusUpdated, abis.TopicNodeUrlUpdated, abis.TopicNodeCometBftPubKeyUpdated:
+	case abis.TopicNodeAdded,
+		abis.TopicNodeStatusUpdated,
+		abis.TopicNodeUrlUpdated,
+		abis.TopicNodeCometBftPubKeyUpdated:
 		if len(l.Topics) < 2 {
 			return nil
 		}
 		nodeAddr := common.BytesToAddress(l.Topics[1].Bytes())
-		n, err := nodeReg.GetNode(&bind.CallOpts{Context: ctx, BlockNumber: new(big.Int).SetUint64(l.BlockNumber)}, nodeAddr)
+		n, err := nodeReg.GetNode(
+			&bind.CallOpts{Context: ctx, BlockNumber: new(big.Int).SetUint64(l.BlockNumber)},
+			nodeAddr,
+		)
 		if err != nil {
 			// Fall back to latest on non-archive op-geth nodes (R17).
 			n, err = nodeReg.GetNode(&bind.CallOpts{Context: ctx}, nodeAddr)
@@ -845,7 +920,11 @@ func applyUpstreamLogTx(
 			return nil
 		}
 		op := common.BytesToAddress(l.Topics[1].Bytes())
-		_, err := tx.Exec(ctx, `INSERT INTO operators (operator_address) VALUES ($1) ON CONFLICT DO NOTHING`, op.Bytes())
+		_, err := tx.Exec(
+			ctx,
+			`INSERT INTO operators (operator_address) VALUES ($1) ON CONFLICT DO NOTHING`,
+			op.Bytes(),
+		)
 		return err
 
 	case abis.TopicOperatorRemoved:
@@ -861,7 +940,11 @@ func applyUpstreamLogTx(
 			return nil
 		}
 		mgr := common.BytesToAddress(l.Topics[1].Bytes())
-		_, err := tx.Exec(ctx, `INSERT INTO config_managers (manager_address) VALUES ($1) ON CONFLICT DO NOTHING`, mgr.Bytes())
+		_, err := tx.Exec(
+			ctx,
+			`INSERT INTO config_managers (manager_address) VALUES ($1) ON CONFLICT DO NOTHING`,
+			mgr.Bytes(),
+		)
 		return err
 
 	case abis.TopicConfigurationManagerRemoved:
@@ -894,7 +977,13 @@ func applyUpstreamLogTx(
 	return nil
 }
 
-func callOwner(ctx context.Context, client *ethclient.Client, abis *ContractABIs, registryAddr common.Address, blockNum *big.Int) (common.Address, error) {
+func callOwner(
+	ctx context.Context,
+	client *ethclient.Client,
+	abis *ContractABIs,
+	registryAddr common.Address,
+	blockNum *big.Int,
+) (common.Address, error) {
 	data, err := abis.OwnableABI.Pack("owner")
 	if err != nil {
 		return common.Address{}, err
@@ -984,7 +1073,9 @@ func VerifyParity(
 		if !ok {
 			return fmt.Errorf("node %s present on chain but missing in DB", cn.NodeAddress.Hex())
 		}
-		if cn.Url != dn.Url || cn.Status != dn.Status || cn.Operator != dn.Operator || cn.CometBftPubKey != dn.CometBftPubKey {
+		if cn.Url != dn.Url || cn.Status != dn.Status || cn.Operator != dn.Operator ||
+			cn.PermanentIndex != dn.PermanentIndex ||
+			cn.CometBftPubKey != dn.CometBftPubKey {
 			return fmt.Errorf("node %s field mismatch: chain=%+v db=%+v", cn.NodeAddress.Hex(), cn, dn)
 		}
 	}
@@ -1015,7 +1106,13 @@ func VerifyParity(
 			return fmt.Errorf("config key=%x block=%d present on chain but missing in DB", cc.Key, cc.BlockNumber)
 		}
 		if !bytes.Equal(cc.Value, dv) {
-			return fmt.Errorf("config key=%x block=%d value mismatch: chain=%x db=%x", cc.Key, cc.BlockNumber, cc.Value, dv)
+			return fmt.Errorf(
+				"config key=%x block=%d value mismatch: chain=%x db=%x",
+				cc.Key,
+				cc.BlockNumber,
+				cc.Value,
+				dv,
+			)
 		}
 	}
 
@@ -1029,7 +1126,13 @@ func VerifyParity(
 		return err
 	}
 	if uint64(chainTotal) != dbTotal {
-		return fmt.Errorf("stream count mismatch (pinned=%v block=%d): chain=%d db=%d", opts.Pinned, checkBlock, chainTotal, dbTotal)
+		return fmt.Errorf(
+			"stream count mismatch (pinned=%v block=%d): chain=%d db=%d",
+			opts.Pinned,
+			checkBlock,
+			chainTotal,
+			dbTotal,
+		)
 	}
 
 	var actualRows int64
@@ -1050,7 +1153,12 @@ func VerifyParity(
 			return err
 		}
 		if uint64(cc) != dc {
-			return fmt.Errorf("node %s stream count mismatch (note: on-chain set can drift if syncNodesOnStreams was needed): chain=%d db=%d", n.NodeAddress.Hex(), cc, dc)
+			return fmt.Errorf(
+				"node %s stream count mismatch (note: on-chain set can drift if syncNodesOnStreams was needed): chain=%d db=%d",
+				n.NodeAddress.Hex(),
+				cc,
+				dc,
+			)
 		}
 		var nodeRowCount, nodeMaxPlusOne int64
 		if err := store.pool.QueryRow(ctx, `
@@ -1059,7 +1167,12 @@ func VerifyParity(
 			return err
 		}
 		if nodeRowCount != nodeMaxPlusOne {
-			return fmt.Errorf("stream_nodes index gap on node %s: COUNT(*)=%d MAX(idx)+1=%d", n.NodeAddress.Hex(), nodeRowCount, nodeMaxPlusOne)
+			return fmt.Errorf(
+				"stream_nodes index gap on node %s: COUNT(*)=%d MAX(idx)+1=%d",
+				n.NodeAddress.Hex(),
+				nodeRowCount,
+				nodeMaxPlusOne,
+			)
 		}
 	}
 
@@ -1098,8 +1211,14 @@ func VerifyParity(
 			}
 			if dbSt.Stream.LastMiniblockNum == 0 {
 				if chainGenHash != dbGenHash || !bytes.Equal(chainGenBytes, dbGenBytes) {
-					return fmt.Errorf("sample mb==0 stream %x genesis mismatch: chainHash=%x dbHash=%x chainLen=%d dbLen=%d",
-						dbSt.Id, chainGenHash, dbGenHash, len(chainGenBytes), len(dbGenBytes))
+					return fmt.Errorf(
+						"sample mb==0 stream %x genesis mismatch: chainHash=%x dbHash=%x chainLen=%d dbLen=%d",
+						dbSt.Id,
+						chainGenHash,
+						dbGenHash,
+						len(chainGenBytes),
+						len(dbGenBytes),
+					)
 				}
 			} else if dbGenHash != ([32]byte{}) && chainGenHash != dbGenHash {
 				return fmt.Errorf("sample stream %x genesis hash mismatch: chainHash=%x dbHash=%x", dbSt.Id, chainGenHash, dbGenHash)
@@ -1126,15 +1245,28 @@ func VerifyParity(
 
 			if expectNotFound {
 				if upstreamErr == nil {
-					return fmt.Errorf("raw eth_call %s: expected upstream NOT_FOUND revert, got success 0x%x", label, upstreamOut)
+					return fmt.Errorf(
+						"raw eth_call %s: expected upstream NOT_FOUND revert, got success 0x%x",
+						label,
+						upstreamOut,
+					)
 				}
 				if localErr == nil {
-					return fmt.Errorf("raw eth_call %s: expected local NOT_FOUND revert, got success %v", label, localRes)
+					return fmt.Errorf(
+						"raw eth_call %s: expected local NOT_FOUND revert, got success %v",
+						label,
+						localRes,
+					)
 				}
 				expectedRevert := EncodeRevertString(ErrNotFound)
 				expectedHex := "0x" + hex.EncodeToString(expectedRevert)
 				if localErr.Data != expectedHex {
-					return fmt.Errorf("raw eth_call %s: local revert data=%v want=%s", label, localErr.Data, expectedHex)
+					return fmt.Errorf(
+						"raw eth_call %s: local revert data=%v want=%s",
+						label,
+						localErr.Data,
+						expectedHex,
+					)
 				}
 				var dataErr rpc.DataError
 				if errors.As(upstreamErr, &dataErr) {
@@ -1160,7 +1292,12 @@ func VerifyParity(
 				return fmt.Errorf("raw eth_call %s decode local hex: %w", label, err)
 			}
 			if !bytes.Equal(upstreamOut, localOut) {
-				return fmt.Errorf("raw eth_call %s ABI byte mismatch: upstreamLen=%d localLen=%d", label, len(upstreamOut), len(localOut))
+				return fmt.Errorf(
+					"raw eth_call %s ABI byte mismatch: upstreamLen=%d localLen=%d",
+					label,
+					len(upstreamOut),
+					len(localOut),
+				)
 			}
 			return nil
 		}
