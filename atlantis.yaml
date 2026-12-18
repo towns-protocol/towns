@@ -1,0 +1,8 @@
+version: 3
+projects:
+  - name: infra-plan
+    dir: infra
+    workspace: default
+    autoplan:
+      when_modified: ["*.tf", "*.tfvars"]
+      enabled: true
