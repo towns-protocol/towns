@@ -60,3 +60,5 @@ module "runner-gke" {
     file("${path.module}/values.yaml")
   ]
 }
+
+# runner pool sizing review
