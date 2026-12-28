@@ -54,8 +54,10 @@ type ApplyHistoricalContent struct {
 }
 
 type streamSyncInitRecord struct {
-	trackedView events.TrackedStreamView
-	streamId    shared.StreamId
+	// Count consecutive peers in startup backoff before parking this stream.
+	coolingPeers int
+	trackedView  events.TrackedStreamView
+	streamId     shared.StreamId
 
 	// Describes if and how historical content should be applied
 	applyHistoricalContent ApplyHistoricalContent
@@ -106,6 +108,11 @@ type syncSessionRunner struct {
 
 	syncStarted sync.WaitGroup
 
+	// Published by syncStarted.Done. Only failed handshakes carry a cooldown
+	// into the next runner for this node. Full and established sessions do not.
+	retryDelay time.Duration
+	retryAt    time.Time
+
 	// the syncSessionRunner is locked when streams are being added or relocated, or the runner is being closed.
 	// All fields below the mutex are synchronized.
 	mu sync.Mutex
@@ -139,6 +146,7 @@ func (ssr *syncSessionRunner) AddStream(
 		ssr.mu.Unlock()
 		return base.RiverError(protocol.Err_SYNC_SESSION_RUNNER_UNASSIGNABLE, "Sync runner session is not assignable")
 	}
+	record.coolingPeers = 0
 	ssr.streamRecords.Store(record.streamId, &record)
 	ssr.mu.Unlock()
 
@@ -459,6 +467,37 @@ func (ssr *syncSessionRunner) WaitUntilStarted() {
 	ssr.syncStarted.Wait()
 }
 
+func (ssr *syncSessionRunner) startupFailed() {
+	ssr.retryDelay = min(time.Minute, max(time.Second, 2*ssr.retryDelay))
+	ssr.retryAt = time.Now().Add(ssr.retryDelay)
+	ssr.syncStarted.Done()
+}
+
+// Try other replicas immediately. After a full round, park the record without
+// occupying a worker, a node semaphore or the unfilledSyncs map lock.
+func (ssr *syncSessionRunner) deferRetry(ctx context.Context, record *streamSyncInitRecord) bool {
+	delay := time.Until(ssr.retryAt)
+	if delay <= 0 {
+		return false
+	}
+	record.remotes.AdvanceStickyPeer(ssr.node)
+	record.coolingPeers++
+	peers, _ := record.remotes.GetRemotesAndIsLocal()
+	requeue := func() {
+		select {
+		case <-ctx.Done():
+		case ssr.relocateStreams <- record:
+		}
+	}
+	if record.coolingPeers < len(peers) {
+		requeue()
+	} else {
+		record.coolingPeers = 0
+		time.AfterFunc(delay, requeue)
+	}
+	return true
+}
+
 // To be launched via a go routine.
 func (ssr *syncSessionRunner) Run() {
 	streamClient, err := ssr.nodeRegistry.GetStreamServiceClientForAddress(ssr.node)
@@ -468,7 +507,7 @@ func (ssr *syncSessionRunner) Run() {
 			Tag("node", ssr.node).
 			LogWarn(logging.FromCtx(ssr.syncCtx)))
 
-		ssr.syncStarted.Done()
+		ssr.startupFailed()
 		return
 	}
 
@@ -487,10 +526,11 @@ func (ssr *syncSessionRunner) Run() {
 			Message("Unable to create a remote syncer for node, closing sync session runner").
 			Tag("targetNode", ssr.node).
 			LogWarn(logging.FromCtx(ssr.syncCtx)))
-		ssr.syncStarted.Done()
+		ssr.startupFailed()
 		return
 	}
 
+	ssr.retryDelay = 0
 	ssr.syncer = syncer
 	go ssr.syncer.Run()
 
@@ -937,6 +977,10 @@ func (msr *MultiSyncRunner) addToSync(
 
 		if base.IsRiverErrorCode(err, protocol.Err_SYNC_SESSION_RUNNER_UNASSIGNABLE) ||
 			base.IsRiverErrorCode(err, protocol.Err_UNAVAILABLE) {
+			// AddStream waited for startup, so the handshake result is visible.
+			if runner.deferRetry(rootCtx, record) {
+				return
+			}
 			// If the sync operation is full OR the remote node is not available, we need to
 			// re-assign the stream to a new sync session runner.
 			newRunner := newSyncSessionRunner(
@@ -978,6 +1022,7 @@ func (msr *MultiSyncRunner) addToSync(
 				func(oldRunner *syncSessionRunner, loaded bool) (*syncSessionRunner, xsync.ComputeOp) {
 					if loaded && oldRunner == runner {
 						installed = true
+						newRunner.retryDelay = runner.retryDelay
 						go newRunner.Run()
 						newRunner.WaitUntilStarted()
 						return newRunner, xsync.UpdateOp
