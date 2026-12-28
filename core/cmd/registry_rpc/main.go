@@ -295,6 +295,7 @@ func main() {
 
 	// --- follow ---
 	var (
+		confirmations     uint64
 		followOnce        bool
 		followUpstreamRPC string
 		followAllowPublic bool
@@ -320,6 +321,7 @@ func main() {
 				followUpstreamRPC,
 				common.HexToAddress(registryAddr),
 				followOnce,
+				confirmations,
 				log,
 			)
 			if err != nil {
@@ -333,7 +335,8 @@ func main() {
 		StringVar(&followUpstreamRPC, "upstream-rpc", envOr("UPSTREAM_RIVER_RPC_URL", ""), "Direct upstream Caldera River Chain RPC URL (required)")
 	followCmd.Flags().
 		BoolVar(&followAllowPublic, "allow-public-upstream", false, "Allow mainnet.rpc.towns.com/mainnet.rpc.river.build as upstream (only safe before DNS cutover)")
-	followCmd.Flags().BoolVar(&followOnce, "once", true, "Exit after catching up to head")
+	followCmd.Flags().Uint64Var(&confirmations, "confirmations", 0, "Leave this many upstream blocks unprocessed at the tip")
+	followCmd.Flags().BoolVar(&followOnce, "once", true, "Exit after catching up to the confirmed head")
 
 	// --- verify ---
 	var (

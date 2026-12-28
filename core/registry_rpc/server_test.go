@@ -1093,8 +1093,20 @@ func TestFollowLogs_MissingTrieNodeFallback(t *testing.T) {
 			LastMiniblockNum:  1,
 		}}))
 
+	t.Run("confirmations", func(t *testing.T) {
+		head, err := srcClient.BlockNumber(ctx)
+		require.NoError(t, err)
+		for _, tc := range []struct{ lag, want uint64 }{{head + 1, 1000}, {3, head - 3}} {
+			synced, err := FollowLogs(ctx, dstStore, abis, pruningProxy.URL, regAddr, true, tc.lag, nil)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, synced)
+			meta, err := dstStore.GetMeta(ctx)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, meta.LastSyncedBlock)
+		}
+	})
 	// FollowLogs through the pruning proxy MUST succeed via latest fallback!
-	syncedBlock, err := FollowLogs(ctx, dstStore, abis, pruningProxy.URL, regAddr, true, nil)
+	syncedBlock, err := FollowLogs(ctx, dstStore, abis, pruningProxy.URL, regAddr, true, 0, nil)
 	require.NoError(t, err)
 	require.Greater(t, syncedBlock, uint64(1000))
 
@@ -1144,9 +1156,32 @@ func TestFollowLogs_MissingTrieNodeFallback(t *testing.T) {
 	require.NoError(t, err)
 	_, err = dstStore.PromoteAuthoritative(ctx, 1000)
 	require.ErrorContains(t, err, "incomplete")
+	// Reproduce adjacent and separated duplicates from upstream contract arrays.
+	other := common.HexToAddress("0x42")
+	fixtures := []struct {
+		id    [32]byte
+		nodes []common.Address
+	}{
+		{sidA, []common.Address{nodeAddr, nodeAddr, other}},
+		{sidB, []common.Address{nodeAddr, other, nodeAddr}},
+	}
+	for _, f := range fixtures {
+		_, err = srcStore.pool.Exec(ctx, "UPDATE streams SET nodes=$1 WHERE stream_id=$2", encodeAddresses(f.nodes), f.id[:])
+		require.NoError(t, err)
+	}
 	options.MaxStreams = 0
 	_, err = ExportSnapshot(ctx, dstStore, abis, options, nil)
 	require.NoError(t, err)
+	for i, f := range fixtures {
+		got, err := dstStore.GetStream(ctx, f.id, 0, true)
+		require.NoError(t, err)
+		require.Equal(t, f.nodes, got.Nodes)
+		for _, addr := range []common.Address{nodeAddr, other} {
+			var idx int64
+			require.NoError(t, dstStore.pool.QueryRow(ctx, "SELECT idx FROM stream_nodes WHERE node_address=$1 AND stream_id=$2", addr.Bytes(), f.id[:]).Scan(&idx))
+			require.Equal(t, int64(i), idx)
+		}
+	}
 	first, err := dstStore.PromoteAuthoritative(ctx, 1000)
 	require.NoError(t, err)
 	second, err := dstStore.PromoteAuthoritative(ctx, 1000)

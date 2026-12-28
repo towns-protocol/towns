@@ -548,7 +548,10 @@ func ExportSnapshot(
 			s.created_block,
 			NULL
 		FROM streams s
-		CROSS JOIN LATERAL unnest(s.nodes) AS node_addr
+		-- Preserve ordered streams.nodes, but rank each membership only once.
+		CROSS JOIN LATERAL (
+			SELECT DISTINCT addr FROM unnest(s.nodes) AS u(addr)
+		) AS membership(node_addr)
 	`); err != nil {
 		return 0, fmt.Errorf("build stream_nodes: %w", err)
 	}
@@ -573,7 +576,7 @@ func ExportSnapshot(
 	return headNum, nil
 }
 
-// FollowLogs incrementally applies RiverRegistry logs from last_synced_block+1 up to head (once or continuously).
+// FollowLogs incrementally applies RiverRegistry logs from last_synced_block+1 up to head minus confirmations (once or continuously).
 func FollowLogs(
 	ctx context.Context,
 	store *Store,
@@ -581,6 +584,7 @@ func FollowLogs(
 	rpcURL string,
 	registryAddr common.Address,
 	once bool,
+	confirmations uint64,
 	log *zap.SugaredLogger,
 ) (uint64, error) {
 	if log == nil {
@@ -617,6 +621,7 @@ func FollowLogs(
 			return 0, err
 		}
 
+		head -= min(head, confirmations)
 		from := meta.LastSyncedBlock + 1
 		if from > head {
 			if once {
