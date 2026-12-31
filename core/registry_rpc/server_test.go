@@ -736,10 +736,6 @@ func TestTombstonedPaginationStability(t *testing.T) {
 	})
 	sendAndSealTx(t, ctx, store, client, chainID, ownerKey, regAddr, data)
 
-	hasTomb, err := store.nodeHasTombstones(ctx, node1Addr)
-	require.NoError(t, err)
-	require.True(t, hasTomb)
-
 	// Historical block read BEFORE removal still sees all 5 streams in original order.
 	histCount, err := store.GetStreamCountOnNode(ctx, node1Addr, headBeforeMove.Number, false)
 	require.NoError(t, err)

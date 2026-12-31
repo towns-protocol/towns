@@ -461,14 +461,13 @@ func (s *Store) GetStreamCount(ctx context.Context, blockNum uint64, isLatest bo
 	return uint64(count), err
 }
 
-func (s *Store) nodeHasTombstones(ctx context.Context, node common.Address) (bool, error) {
-	var has bool
-	err := s.pool.QueryRow(ctx, `
-		SELECT EXISTS(SELECT 1 FROM stream_nodes WHERE node_address = $1 AND removed_block IS NOT NULL)
-	`, node.Bytes()).Scan(&has)
-	return has, err
-}
+// Per-node reads rely on two invariants of stream_nodes, both upheld by addStreamNodeTx and the exporter:
+// idx is dense (0..N-1, rows are never deleted) and created_block never decreases as idx grows.
+// The rows existing at a block are therefore the prefix [0, horizon), and the rows removed by that block
+// all lie inside it, so live positions can be derived from the tombstones alone.
 
+// GetStreamCountOnNode binary searches the horizon, then subtracts the tombstones: O(log N + tombstones).
+// MAX(idx) with a created_block filter would instead walk back over every row newer than blockNum.
 func (s *Store) GetStreamCountOnNode(
 	ctx context.Context,
 	node common.Address,
@@ -479,23 +478,49 @@ func (s *Store) GetStreamCountOnNode(
 	if err != nil {
 		return 0, err
 	}
-	hasTombstones, err := s.nodeHasTombstones(ctx, node)
-	if err != nil {
-		return 0, err
-	}
 	var count int64
-	if !hasTombstones {
-		err = s.pool.QueryRow(ctx, `
-			SELECT COALESCE(MAX(idx) + 1, 0) FROM stream_nodes
-			WHERE node_address = $1 AND created_block <= $2
-		`, node.Bytes(), int64(effBlock)).Scan(&count)
-		return uint64(count), err
-	}
+	// Probing a missing idx yields no row, so a gap hit by the search is an error, not a wrong count.
 	err = s.pool.QueryRow(ctx, `
-		SELECT COUNT(*) FROM stream_nodes
-		WHERE node_address = $1 AND created_block <= $2 AND (removed_block IS NULL OR removed_block > $2)
+		WITH RECURSIVE search(lo, hi) AS (
+			SELECT 0::bigint, COALESCE((SELECT MAX(idx) + 1 FROM stream_nodes WHERE node_address = $1), 0)
+			UNION ALL
+			SELECT CASE WHEN sn.created_block <= $2 THEN sn.idx + 1 ELSE lo END,
+			       CASE WHEN sn.created_block <= $2 THEN hi ELSE sn.idx END
+			FROM search
+			JOIN stream_nodes sn ON sn.node_address = $1 AND sn.idx = (lo + hi) / 2
+			WHERE lo < hi
+		)
+		SELECT lo - (
+			SELECT COUNT(*) FROM stream_nodes
+			WHERE node_address = $1 AND removed_block IS NOT NULL AND removed_block <= $2
+		)
+		FROM search WHERE lo = hi
 	`, node.Bytes(), int64(effBlock)).Scan(&count)
 	return uint64(count), err
+}
+
+// nodeIdxRange translates live positions [start, stop) at blockNum into the idx range holding them.
+// A tombstone at idx t with r tombstones before it follows t-r live rows, so it shifts exactly the
+// positions >= t-r by one. The end is one past position stop-1, leaving out tombstones that trail the page.
+// Cost is O(tombstones), independent of start.
+func (s *Store) nodeIdxRange(
+	ctx context.Context,
+	node common.Address,
+	start, stop, blockNum uint64,
+) (int64, int64, error) {
+	// Keep the shifted positions inside BIGINT; idx never gets near this.
+	const maxPosition = uint64(1) << 62
+	var from, to int64
+	err := s.pool.QueryRow(ctx, `
+		SELECT $2::bigint + COUNT(*) FILTER (WHERE live_before <= $2),
+		       $3::bigint + COUNT(*) FILTER (WHERE live_before < $3)
+		FROM (
+			SELECT idx - (ROW_NUMBER() OVER (ORDER BY idx) - 1) AS live_before
+			FROM stream_nodes
+			WHERE node_address = $1 AND removed_block IS NOT NULL AND removed_block <= $4
+		) tombstones
+	`, node.Bytes(), int64(min(start, maxPosition)), int64(min(stop, maxPosition)), int64(blockNum)).Scan(&from, &to)
+	return from, to, err
 }
 
 func (s *Store) GetPaginatedStreams(
@@ -570,43 +595,21 @@ func (s *Store) GetPaginatedStreamsOnNode(
 	if err != nil {
 		return nil, err
 	}
-	hasTombstones, err := s.nodeHasTombstones(ctx, node)
+	from, to, err := s.nodeIdxRange(ctx, node, start, stop, effBlock)
 	if err != nil {
 		return nil, err
 	}
 
-	var rows pgx.Rows
-	if !hasTombstones {
-		// Common case: zero removals on this node -> O(log N) primary-key range scan.
-		rows, err = s.pool.Query(ctx, `
-			SELECT st.stream_id, (v).last_miniblock_hash, (v).last_miniblock_num, (v).reserved0, (v).flags, (v).nodes
-			FROM stream_nodes sn
-			JOIN streams st ON st.stream_id = sn.stream_id
-			CROSS JOIN (VALUES ($4::bigint)) snap(height) `+streamSnapshot+`
-			WHERE sn.node_address = $1 AND sn.idx >= $2 AND sn.idx < $3 AND sn.created_block <= $4 AND (sn.removed_block IS NULL OR sn.removed_block > $4)
-			ORDER BY sn.idx ASC
-		`, node.Bytes(), int64(start), int64(stop), int64(effBlock))
-	} else {
-		// Tombstones exist: run OFFSET/LIMIT on stream_nodes alone via the covering index,
-		// then join streams only for the returned page rows (R18).
-		limit := stop - start
-		rows, err = s.pool.Query(ctx, `
-			WITH page AS (
-				SELECT idx, stream_id
-				FROM stream_nodes
-				WHERE node_address = $1
-				  AND created_block <= $2
-				  AND (removed_block IS NULL OR removed_block > $2)
-				ORDER BY idx ASC
-				OFFSET $3 LIMIT $4
-			)
-			SELECT st.stream_id, (v).last_miniblock_hash, (v).last_miniblock_num, (v).reserved0, (v).flags, (v).nodes
-			FROM page p
-			JOIN streams st ON st.stream_id = p.stream_id
-			CROSS JOIN (VALUES ($2::bigint)) snap(height) `+streamSnapshot+`
-			ORDER BY p.idx ASC
-		`, node.Bytes(), int64(effBlock), int64(start), int64(limit))
-	}
+	// Bounding both ends keeps this a primary-key range scan of the page plus any tombstones inside it.
+	// A block at or below the sealed head is immutable, so the two statements cannot disagree.
+	rows, err := s.pool.Query(ctx, `
+		SELECT st.stream_id, (v).last_miniblock_hash, (v).last_miniblock_num, (v).reserved0, (v).flags, (v).nodes
+		FROM stream_nodes sn
+		JOIN streams st ON st.stream_id = sn.stream_id
+		CROSS JOIN (VALUES ($4::bigint)) snap(height) `+streamSnapshot+`
+		WHERE sn.node_address = $1 AND sn.idx >= $2 AND sn.idx < $3 AND sn.created_block <= $4 AND (sn.removed_block IS NULL OR sn.removed_block > $4)
+		ORDER BY sn.idx ASC
+	`, node.Bytes(), from, to, int64(effBlock))
 	if err != nil {
 		return nil, err
 	}
@@ -1218,13 +1221,23 @@ func addStreamNodeTx(ctx context.Context, tx pgx.Tx, node common.Address, stream
 	if exists {
 		return nil
 	}
-	var nextIdx int64
-	if err := tx.QueryRow(ctx, `
-		SELECT COALESCE(MAX(idx) + 1, 0) FROM stream_nodes WHERE node_address = $1
-	`, node.Bytes()).Scan(&nextIdx); err != nil {
+	var nextIdx, lastCreated int64
+	err := tx.QueryRow(ctx, `
+		SELECT idx + 1, created_block FROM stream_nodes WHERE node_address = $1 ORDER BY idx DESC LIMIT 1
+	`, node.Bytes()).Scan(&nextIdx, &lastCreated)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return err
 	}
-	_, err := tx.Exec(ctx, `
+	// Per-node reads require created_block to be non-decreasing in idx; refuse to break that.
+	if lastCreated > int64(blockNum) {
+		return fmt.Errorf(
+			"stream_nodes for %s already at block %d, cannot append at %d",
+			node.Hex(),
+			lastCreated,
+			blockNum,
+		)
+	}
+	_, err = tx.Exec(ctx, `
 		INSERT INTO stream_nodes (node_address, idx, stream_id, created_block, removed_block)
 		VALUES ($1, $2, $3, $4, NULL)
 	`, node.Bytes(), nextIdx, streamID[:], int64(blockNum))

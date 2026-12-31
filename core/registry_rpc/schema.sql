@@ -67,7 +67,8 @@ CREATE INDEX IF NOT EXISTS idx_streams_created_block ON streams (created_block);
 
 -- Append-only per-node reverse index with removed_block tombstones so historical
 -- blockNum snapshots remain immutable during multi-minute startup scans.
--- When a node has no tombstones (common case), idx is dense 0..count-1 for O(log N) range scans.
+-- idx is dense 0..N-1 per node (rows are never deleted) and created_block never decreases with idx;
+-- per-node paging and counts depend on both.
 CREATE TABLE IF NOT EXISTS stream_nodes (
     node_address BYTEA NOT NULL,
     idx BIGINT NOT NULL,
@@ -85,11 +86,13 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_stream_nodes_active
     ON stream_nodes (node_address, stream_id)
     WHERE removed_block IS NULL;
 
+-- Lets per-node paging and counts read only the tombstones. Changing it on a populated database scans the
+-- whole table under this script's locks, even with no matching rows; build replacements CONCURRENTLY first.
 CREATE INDEX IF NOT EXISTS idx_stream_nodes_removed
     ON stream_nodes (node_address)
     WHERE removed_block IS NOT NULL;
 
--- Covering index so tombstone OFFSET/LIMIT scans are index-only before joining streams (R18).
+-- Covering index for per-node page range scans and block lookups.
 CREATE INDEX IF NOT EXISTS idx_stream_nodes_covering
     ON stream_nodes (node_address, idx)
     INCLUDE (stream_id, created_block, removed_block);
